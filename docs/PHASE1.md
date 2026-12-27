@@ -121,3 +121,65 @@ ping/pong: 3/3 ok (avg RTT 13.69 ms)
 - **开机自启与防火墙**：M1 仅手动 `app_process` 启动，不安装 KernelSU 模块、不改动防火墙规则。
 - **并发客户端**：单会话互斥，已有客户端在线时新连接会被直接关闭。
 - **锁屏状态**：检测到 `isKeyguardLocked()==true` 时拒绝一切触摸/按键注入，不绕锁。
+
+---
+
+## 7. Milestone M2（iOS 客户端 MVP + 未签名 IPA CI + 主工作区迁移）
+
+### 7.1 iOS 客户端实现 (`ios-client/`, SwiftUI, iOS 16+)
+
+- **连接配置页 (`ContentView.swift` + `KeychainHelper.swift`)**：
+  - 支持输入主机 IP（局域网或 Tailscale）、端口（默认 `28183`）与配对 token（支持显示/隐藏切换）。
+  - 主机与端口持久化至 `UserDefaults`；配对 token 持久化至 iOS Keychain（`com.dandan.remote15` / `pairing-token`，无硬编码密钥或 IP）。
+- **网络与协议 (`Protocol.swift` + `ConnectionManager.swift`)**：
+  - `NWConnection` TCP（`TCP_NODELAY`），严格按 `protocol/PROTOCOL.md` 帧格式（`R1` magic, v1）收发。
+  - 完成 `hello(32B challenge)` → `CryptoKit` `HMAC<SHA256>` `auth` → `auth-result` 握手；鉴权失败或版本不匹配直接停止重试并展示明确中文错误提示。
+  - 解析 `device-info`、`video-config`（Base64 SPS/PPS）、`video-frame`（`ptsUs` + `flags` + Annex-B）；每 `2s` 发送 `ping` 并检测 `6s` `pong` 超时；网络中断时保留最后一帧并按 `1s/2s/4s/8s/15s` 指数退避自动重连。
+- **视频解码与渲染 (`VideoDecoder.swift`)**：
+  - `AVSampleBufferDisplayLayer`（`resizeAspect` 黑边自适应，黑色背景）。
+  - 剥离 SPS/PPS 可能携带的 Annex-B 起始码构建 `CMVideoFormatDescription`；将每帧 H.264 Annex-B NAL 转为 4 字节大端长度前缀 AVCC，封装带 `PTS` 与 `DisplayImmediately` 的 `CMSampleBuffer` 入队渲染。
+  - 收到新 `video-config` 时自动 flush 并重建格式描述；连接成功与解码异常（`AVSampleBufferDisplayLayerFailedToDecode` / `.failed`）时自动发送 `0x32 request-keyframe`。
+- **全屏触摸与悬浮工具栏 (`TouchCaptureView.swift` + `RemoteControlView.swift`)**：
+  - UIKit 透明触摸覆层（`isMultipleTouchEnabled = true`），精确按 aspect-fit 黑边偏移将视图坐标换算为 `device-info` 报告的安卓像素坐标（`1200×2670`），发送 `down/move/up/cancel` 与 `pointerId`（单指固定 `0`，已预留多指 ID 分配表）；按压时长自然支持长按。
+  - 底部半透明可折叠胶囊工具栏，不遮挡屏幕中心，提供 **返回 (`4`)**、**主页 (`3`)**、**多任务 (`187`)**、**请求关键帧**、**断开** 按钮；顶部状态胶囊显示分辨率与 RTT；锁屏时弹出醒目提示并屏蔽触摸发送。
+- **本地静态检查**：Windows 端 `swiftc -parse` 对全部 8 个 Swift 源文件语法解析通过（exit `0`）。
+
+### 7.2 未签名 IPA CI（`.github/workflows/build-ios.yml`）
+
+- 触发方式：**仅 `workflow_dispatch`**（无 `push` 自动触发，节省额度）。
+- 构建流程：`macos-15` runner → `XcodeGen` 生成 `Remote15.xcodeproj` → `xcodebuild -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO` → 打包 `Payload/Remote15.app` 为 `ios-client/dist/Remote15.ipa` → 上传 artifact `Remote15-unsigned-ipa`。
+- 手动触发命令：
+  ```powershell
+  D:\gh\bin\gh.exe workflow run build-ios.yml --ref main
+  ```
+- **M2 CI 阻塞记录（待账号账单/额度处理后复跑）**：
+  - Run `52117414518`（`macos-latest`）：排队 >12 分钟无可用 runner（GitHub 提示 macOS arm64 容量紧张），已手动取消。
+  - Run `52118741642`（`macos-15`）：GitHub 拒绝启动作业，精确报错：
+    `The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check the 'Billing & plans' section in your settings`
+  - 待你在 GitHub `Settings → Billing & plans` 检查私有仓 Actions 额度/支出上限后，直接执行上述 `gh workflow run build-ios.yml --ref main` 即可产出未签名 IPA（`Remote15-unsigned-ipa`）。
+
+### 7.3 iPhone 安装未签名 IPA 与连接步骤
+
+1. **获取未签名 IPA**：在 GitHub Actions 成功运行 `build-ios-unsigned` 后，下载 artifact `Remote15-unsigned-ipa` 并解压出 `Remote15.ipa`（或使用 `D:\gh\bin\gh.exe run download <run-id> -n Remote15-unsigned-ipa`）。
+2. **签名并安装到 iPhone（同 Coda 流程，任选其一）**：
+   - **AltStore / SideStore**：将 `Remote15.ipa` 传至 iPhone，在 AltStore/SideStore 中选择 `+` 导入并使用个人 Apple ID 自签安装（免费证书每 7 天续签一次）。
+   - **Sideloadly / 个人证书重签工具**：导入 `Remote15.ipa` 签名后安装到 iPhone；首次打开前在 iPhone「设置 → 通用 → VPN 与设备管理」信任开发者证书。
+3. **在 iPhone 端连接小米 15**：
+   - 确认小米 15 上 M1 守护进程正在运行（见 §3 启动/检查命令），且 iPhone 与小米 15 在同一局域网（或同在 Tailscale 网内）。
+   - 打开 Remote15 App：
+     - **主机 IP**：填写小米 15 的局域网 IP（`<phone-ip>`）或 Tailscale IP。
+     - **端口**：保持默认 `28183`。
+     - **配对 token**：填入 PC 本地 `D:\antigravity\Remote15\.local-token` 文件内的 64 位十六进制字符串（与手机 `/data/local/tmp/remote15-token` 相同；首次连接时允许 iOS「本地网络」权限弹窗）。
+   - 点击「连接并开始遥控」。
+
+### 7.4 主工作区迁移说明
+
+- **主工作区（今后默认开发目录）**：`D:\antigravity\Remote15`（已从 `origin/main` 干净克隆，并同步本地 `.local-token` 副本，已被 `.gitignore` 排除）。
+- **旧目录保留为备份**：`D:\Date\Desktop\Remote15` 保持原样未删除。
+
+### 7.5 M2 已知限制
+
+- **尚未完成 macOS 真机编译验证**：由于 GitHub 私有仓 Actions 额度/账单限制，CI 作业尚未进入 Xcode 编译阶段；额度恢复后首次运行若出现 Xcode SDK 小差异再微调即可。
+- **尚未包含文本输入与剪贴板 UI**：iOS 端 M2 聚焦画面硬解 + 触摸 + 返回/主页/多任务键，键盘文本（`0x22`）与剪贴板同步（`0x23`）留待 Phase 2。
+- **横竖屏动态切换**：当前连接按初始方向初始化渲染与坐标映射，连接中途旋转自适应留待 Phase 2。
+
