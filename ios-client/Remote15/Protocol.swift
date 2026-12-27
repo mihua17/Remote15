@@ -231,9 +231,25 @@ enum RemoteProtocol {
         let locked: Bool
         let lanIp: String?
         let lanPrefixLen: Int?
+        let lanIps: [String]?
         let displayRefreshRate: Int?
         let targetFps: Int?
         let supportedFps: [Int]?
+        let screenOff: Bool?
+        let screenOffMethod: String?
+
+        var allReportedLanIps: [String] {
+            var list: [String] = []
+            if let ips = lanIps {
+                for ip in ips where !ip.isEmpty && !list.contains(ip) {
+                    list.append(ip)
+                }
+            }
+            if let primary = lanIp, !primary.isEmpty && !list.contains(primary) {
+                list.append(primary)
+            }
+            return list
+        }
     }
 
     struct VideoConfig: Codable, Equatable {

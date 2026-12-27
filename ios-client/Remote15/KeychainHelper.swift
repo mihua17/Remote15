@@ -112,4 +112,12 @@ enum ConnectionPreferences {
     static func saveAudioPreference(_ pref: RemoteProtocol.AudioPreference, for route: NetworkRoute) {
         UserDefaults.standard.set(pref.rawValue, forKey: audioKey(for: route))
     }
+
+    static func loadSnapshot(for route: NetworkRoute) -> RoutePreferenceSnapshot {
+        RoutePreferenceSnapshot(
+            quality: loadQualityPreference(for: route).rawValue,
+            fps: loadFpsPreference(for: route).rawValue,
+            audio: loadAudioPreference(for: route).rawValue
+        )
+    }
 }

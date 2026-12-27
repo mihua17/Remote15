@@ -46,6 +46,7 @@ struct ContentView: View {
     @State private var token: String = KeychainHelper.loadToken()
     @State private var showToken = false
     @State private var showingRemote = false
+    @State private var showingDiagnosticLog = false
 
     private var parsedPort: UInt16? {
         UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -211,6 +212,15 @@ struct ContentView: View {
                 }
             )
         }
+        .sheet(isPresented: $showingDiagnosticLog) {
+            DiagnosticLogView(
+                logStore: connection.diagnosticLog,
+                liveWifi: wifiMonitor.wifiInterface,
+                lastDialedHost: connection.lastDialedHost.isEmpty ? host : connection.lastDialedHost,
+                lastDaemonLanIps: connection.lastDaemonLanIps,
+                lastVerdictText: connection.lastRouteEvaluation?.summary ?? "预判：\(currentRoute.label)"
+            )
+        }
     }
 
     private var brandHeader: some View {
@@ -254,6 +264,32 @@ struct ContentView: View {
             }
 
             Spacer()
+
+            Button {
+                YueYaoHaptics.light()
+                wifiMonitor.refresh()
+                showingDiagnosticLog = true
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text("日志")
+                        .font(.system(size: 10, weight: .medium))
+                }
+                .foregroundStyle(YueYaoTheme.warmGlow)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(YueYaoTheme.cardSurface.opacity(0.9))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(YueYaoTheme.cardBorder, lineWidth: 1)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("打开诊断日志")
         }
     }
 
@@ -333,11 +369,13 @@ struct ContentView: View {
                     Image(systemName: currentRoute == .sameLan ? "wifi" : "globe")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(routeColor(for: currentRoute))
-                    Text("链路判定：\(currentRoute.label)")
+                    Text("连接前预判：\(currentRoute.label)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(routeColor(for: currentRoute))
                     Spacer()
-                    Text(wifiMonitor.wifiInterface == nil ? "未连 Wi-Fi" : "Wi-Fi 子网已检测")
+                    Text(wifiMonitor.wifiInterface == nil
+                         ? "未连 Wi-Fi"
+                         : (currentRoute == .remote ? "连接后按设备 LAN IP 复核" : "Wi-Fi 同子网"))
                         .font(.caption2)
                         .foregroundStyle(YueYaoTheme.textSecondary)
                 }
@@ -398,7 +436,7 @@ struct ContentView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text("自动默认：同局域网 = 原画 + 120fps + 有声；远程 = 720p + 60fps + 静音。两类链路的手动设置独立记忆。")
+                Text("自动默认：同局域网 = 原画 + 120fps + 有声；远程 = 720p + 60fps + 静音。经 Tailscale 连接但双方在同一 Wi-Fi 时，连上后将自动升级为同局域网；手动选择绝不被覆盖。")
                     .font(.caption2)
                     .foregroundStyle(YueYaoTheme.textSecondary)
             }

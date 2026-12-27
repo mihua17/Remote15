@@ -5,9 +5,10 @@ import CryptoKit
 import UIKit
 
 /// Manages TCP NWConnection lifecycle, protocol v1 framing, HMAC-SHA256 handshake,
+/// post-connect real same-LAN detection (comparing iPhone en0 against daemon-reported LAN IPs),
 /// 2s ping/pong heartbeat with 6s timeout, exponential backoff reconnect, live quality & fps switching,
-/// AAC-LC audio streaming, pseudo screen-off control, text commit, bidirectional clipboard,
-/// and 1s stream stats sampling.
+/// AAC-LC audio streaming, persistent pseudo screen-off sync, text commit, bidirectional clipboard,
+/// diagnostic logging, and 1s stream stats sampling.
 final class ConnectionManager: ObservableObject {
     enum ConnectionState: Equatable {
         case disconnected
@@ -46,7 +47,11 @@ final class ConnectionManager: ObservableObject {
 
     @Published private(set) var state: ConnectionState = .disconnected
     @Published private(set) var activeRoute: NetworkRoute = .remote
-    @Published private(set) var sameLanCrossCheckHint: Bool = false
+    @Published private(set) var routeIsPreliminary: Bool = true
+    @Published private(set) var sameLanUpgradedFromNonLanDial: Bool = false
+    @Published private(set) var lastRouteEvaluation: RouteEvaluation?
+    @Published private(set) var lastDialedHost: String = ""
+    @Published private(set) var lastDaemonLanIps: [String] = []
     @Published private(set) var deviceInfo: RemoteProtocol.DeviceInfo?
     @Published private(set) var videoConfig: RemoteProtocol.VideoConfig?
     @Published private(set) var audioConfig: RemoteProtocol.AudioConfig?
@@ -64,6 +69,7 @@ final class ConnectionManager: ObservableObject {
 
     let videoDecoder = VideoDecoder()
     let audioPlayer = AudioPlayer()
+    let diagnosticLog = DiagnosticLogStore.shared
     var onAuthenticated: ((String, UInt16) -> Void)?
 
     private let netQueue = DispatchQueue(label: "com.dandan.remote15.network", qos: .userInteractive)
@@ -76,6 +82,10 @@ final class ConnectionManager: ObservableObject {
     private var activeToken: Data = Data()
     private var sessionRoute: NetworkRoute = .remote
     private var sessionLocalWifi: LocalIPv4Interface?
+    private var sessionManualOverrides = SessionManualOverrides.none
+    private var initialSettingsDispatched = false
+    private var hasLoggedInitialScreenOff = false
+    private var initialConfigFallbackWorkItem: DispatchWorkItem?
     private var targetQuality: RemoteProtocol.VideoQuality = .p720
     private var targetFps: RemoteProtocol.TargetFps = .fps60
     private var targetAudioEnabled: Bool = false
@@ -90,9 +100,13 @@ final class ConnectionManager: ObservableObject {
     private var pingSeq: UInt32 = 0
     private var pendingPings: [UInt32: Date] = [:]
     private var lastPongDate = Date()
+    private var pongSampleCount: Int = 0
+    private var lastLoggedRttMs: Int = -1
 
     // Tracked strictly on netQueue
     private var latestVideoPtsUs: Int64 = 0
+    private var latestStatsFps: Double = 0
+    private var latestStatsMbps: Double = 0
     private var windowFrames: Int = 0
     private var windowBytes: Int = 0
     private var windowStartDate = Date()
@@ -130,6 +144,23 @@ final class ConnectionManager: ObservableObject {
             return
         }
 
+        // Defense-in-depth: register secret in memory only so it can never be written to diagnostic logs.
+        diagnosticLog.registerSensitiveToken(trimmedToken)
+
+        let prelimEval = NetworkClassifier.evaluatePreliminary(dialedHost: trimmedHost, localWifi: localWifi)
+        let prelimPrefs = ConnectionPreferences.loadSnapshot(for: route)
+        let prelimResolved = ResolvedSessionSettings.resolve(route: route, routePref: prelimPrefs)
+
+        diagnosticLog.log(.session, "Connect initiated -> dialed=\(trimmedHost):\(port)")
+        diagnosticLog.log(
+            .detect,
+            "Pre-connect preliminary verdict=\(prelimEval.route.label), dialed=\(trimmedHost), en0=\(localWifi?.displayText ?? "none"), summary=\(prelimEval.summary); steps=[\(prelimEval.steps.joined(separator: " | "))]"
+        )
+        diagnosticLog.log(
+            .settings,
+            "Preliminary settings (\(route.label)): \(prelimResolved.diagnosticDescription)"
+        )
+
         netQueue.async { [weak self] in
             guard let self = self else { return }
             self.cancelActiveConnectionLocked()
@@ -138,12 +169,17 @@ final class ConnectionManager: ObservableObject {
             self.activeToken = Data(trimmedToken.utf8)
             self.sessionRoute = route
             self.sessionLocalWifi = localWifi
+            self.sessionManualOverrides = .none
+            self.initialSettingsDispatched = false
+            self.hasLoggedInitialScreenOff = false
             self.targetQuality = initialQuality
             self.targetFps = initialFps
             self.targetAudioEnabled = initialAudio
             self.manualDisconnect = false
             self.reconnectAttempt = 0
             self.latestVideoPtsUs = 0
+            self.pongSampleCount = 0
+            self.lastLoggedRttMs = -1
             self.videoDecoder.reset(removeImage: true)
             self.audioPlayer.stop()
             self.audioPlayer.setMuted(!initialAudio)
@@ -153,7 +189,11 @@ final class ConnectionManager: ObservableObject {
                 self.currentFps = 0
                 self.currentBitrateMbps = 0
                 self.activeRoute = route
-                self.sameLanCrossCheckHint = false
+                self.routeIsPreliminary = true
+                self.sameLanUpgradedFromNonLanDial = false
+                self.lastRouteEvaluation = prelimEval
+                self.lastDialedHost = trimmedHost
+                self.lastDaemonLanIps = []
                 self.activeQuality = initialQuality
                 self.activeFps = initialFps
                 self.audioEnabled = initialAudio
@@ -172,6 +212,7 @@ final class ConnectionManager: ObservableObject {
     func retryNow() {
         netQueue.async { [weak self] in
             guard let self = self, !self.activeHost.isEmpty, !self.activeToken.isEmpty else { return }
+            self.diagnosticLog.log(.session, "Manual retry requested -> \(self.activeHost):\(self.activePort)")
             self.manualDisconnect = false
             self.reconnectAttempt = 0
             self.cancelActiveConnectionLocked()
@@ -182,10 +223,14 @@ final class ConnectionManager: ObservableObject {
     func disconnect() {
         netQueue.async { [weak self] in
             guard let self = self else { return }
+            let wasHost = self.activeHost
             self.manualDisconnect = true
             self.cancelActiveConnectionLocked()
             self.videoDecoder.reset(removeImage: true)
             self.audioPlayer.stop()
+            if !wasHost.isEmpty {
+                self.diagnosticLog.log(.session, "Disconnected by user (host=\(wasHost); daemon pseudo-off persists independently)")
+            }
             self.updateUI {
                 self.state = .disconnected
                 self.pingRttMs = nil
@@ -193,7 +238,7 @@ final class ConnectionManager: ObservableObject {
                 self.currentBitrateMbps = 0
                 self.screenOff = false
                 self.screenOffMethod = nil
-                self.sameLanCrossCheckHint = false
+                self.sameLanUpgradedFromNonLanDial = false
                 self.clipboardFeedback = nil
             }
         }
@@ -202,8 +247,10 @@ final class ConnectionManager: ObservableObject {
     func setQuality(_ quality: RemoteProtocol.VideoQuality) {
         netQueue.async { [weak self] in
             guard let self = self else { return }
+            self.sessionManualOverrides.quality = quality.rawValue
             self.targetQuality = quality
             let fps = self.targetFps
+            self.diagnosticLog.log(.settings, "Manual quality=\(quality.rawValue) (fps=\(fps.rawValue), route=\(self.sessionRoute.label))")
             self.updateUI {
                 self.activeQuality = quality
             }
@@ -216,7 +263,9 @@ final class ConnectionManager: ObservableObject {
     func setFps(_ fps: RemoteProtocol.TargetFps) {
         netQueue.async { [weak self] in
             guard let self = self else { return }
+            self.sessionManualOverrides.fps = fps.rawValue
             self.targetFps = fps
+            self.diagnosticLog.log(.settings, "Manual fps=\(fps.rawValue) (quality=\(self.targetQuality.rawValue), route=\(self.sessionRoute.label))")
             self.updateUI {
                 self.activeFps = fps
             }
@@ -229,11 +278,13 @@ final class ConnectionManager: ObservableObject {
     func setAudioEnabled(_ enabled: Bool) {
         netQueue.async { [weak self] in
             guard let self = self else { return }
+            self.sessionManualOverrides.audio = enabled
             self.targetAudioEnabled = enabled
             self.audioPlayer.setMuted(!enabled)
             if !enabled {
                 self.audioPlayer.stop()
             }
+            self.diagnosticLog.log(.settings, "Manual audio=\(enabled ? "ON" : "OFF") (route=\(self.sessionRoute.label))")
             self.updateUI {
                 self.audioEnabled = enabled
                 if !enabled {
@@ -251,6 +302,7 @@ final class ConnectionManager: ObservableObject {
     }
 
     func setScreenOff(_ off: Bool) {
+        diagnosticLog.log(.screenOff, "Send set-screen-off -> \(off ? "ON" : "OFF")")
         let frame = RemoteProtocol.encodeSetScreenOff(off)
         sendRaw(frame)
     }
@@ -325,8 +377,12 @@ final class ConnectionManager: ObservableObject {
         generation &+= 1
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
+        initialConfigFallbackWorkItem?.cancel()
+        initialConfigFallbackWorkItem = nil
         stopTimersLocked()
         authenticated = false
+        initialSettingsDispatched = false
+        hasLoggedInitialScreenOff = false
         latestVideoPtsUs = 0
         receiveBuffer.removeAll(keepingCapacity: false)
         connection?.stateUpdateHandler = nil
@@ -343,6 +399,8 @@ final class ConnectionManager: ObservableObject {
         generation &+= 1
         let gen = generation
         authenticated = false
+        initialSettingsDispatched = false
+        hasLoggedInitialScreenOff = false
         receiveBuffer.removeAll(keepingCapacity: true)
 
         let tcpOptions = NWProtocolTCP.Options()
@@ -362,6 +420,7 @@ final class ConnectionManager: ObservableObject {
             guard let self = self, self.generation == gen else { return }
             switch newState {
             case .ready:
+                self.diagnosticLog.log(.session, "TCP ready (\(self.activeHost):\(self.activePort)); starting HMAC handshake")
                 self.updateUI {
                     self.state = .authenticating
                 }
@@ -457,6 +516,32 @@ final class ConnectionManager: ObservableObject {
         return true
     }
 
+    private func dispatchInitialSettingsLocked(conn: NWConnection, reason: String) {
+        guard !initialSettingsDispatched else { return }
+        initialSettingsDispatched = true
+        initialConfigFallbackWorkItem?.cancel()
+        initialConfigFallbackWorkItem = nil
+
+        let qualityFrame = RemoteProtocol.encodeSetQuality(targetQuality, fps: targetFps)
+        conn.send(content: qualityFrame, completion: .contentProcessed { _ in })
+
+        audioPlayer.setMuted(!targetAudioEnabled)
+        if targetAudioEnabled {
+            let audioFrame = RemoteProtocol.encodeSetAudio(true)
+            conn.send(content: audioFrame, completion: .contentProcessed { _ in })
+        } else {
+            audioPlayer.stop()
+        }
+
+        let reqKf = RemoteProtocol.encodeFrame(type: .requestKeyframe)
+        conn.send(content: reqKf, completion: .contentProcessed { _ in })
+
+        diagnosticLog.log(
+            .settings,
+            "Dispatched initial settings (\(reason), route=\(sessionRoute.label)): quality=\(targetQuality.rawValue), fps=\(targetFps.rawValue), audio=\(targetAudioEnabled ? "ON" : "OFF")"
+        )
+    }
+
     private func handleFrameLocked(rawType: UInt8, payload: Data, conn: NWConnection, gen: UInt64) -> Bool {
         guard let msgType = RemoteProtocol.Msg(rawValue: rawType) else {
             return true
@@ -481,18 +566,20 @@ final class ConnectionManager: ObservableObject {
                 authenticated = true
                 reconnectAttempt = 0
                 lastPongDate = Date()
+                pongSampleCount = 0
+                lastLoggedRttMs = -1
                 startTimersLocked(conn: conn, gen: gen)
+                diagnosticLog.log(.session, "Auth OK (HMAC-SHA256 verified); awaiting device-info for real same-LAN verdict")
 
-                // Send set-quality (carrying width + target fps + bitrate) FIRST so daemon starts
-                // the encoder directly in the resolved tier (e.g. 原画 @120fps on same-LAN) with no 720p flash.
-                let qualityFrame = RemoteProtocol.encodeSetQuality(targetQuality, fps: targetFps)
-                conn.send(content: qualityFrame, completion: .contentProcessed { _ in })
-                if targetAudioEnabled {
-                    let audioFrame = RemoteProtocol.encodeSetAudio(true)
-                    conn.send(content: audioFrame, completion: .contentProcessed { _ in })
+                // Daemon sends device-info immediately after auth-result (within ~1-5ms) and waits 250ms
+                // for our initial set-quality. Wait briefly for device-info so we evaluate the REAL
+                // same-LAN verdict first and start the encoder directly at 原画+120fps+audio when same-LAN!
+                let fallbackWork = DispatchWorkItem { [weak self] in
+                    guard let self = self, self.generation == gen, self.authenticated else { return }
+                    self.dispatchInitialSettingsLocked(conn: conn, reason: "preliminary-fallback-timeout")
                 }
-                let reqKf = RemoteProtocol.encodeFrame(type: .requestKeyframe)
-                conn.send(content: reqKf, completion: .contentProcessed { _ in })
+                initialConfigFallbackWorkItem = fallbackWork
+                netQueue.asyncAfter(deadline: .now() + 0.18, execute: fallbackWork)
 
                 let connectedHost = activeHost
                 let connectedPort = activePort
@@ -507,26 +594,102 @@ final class ConnectionManager: ObservableObject {
                     self.activeFps = appliedFps
                     self.audioEnabled = appliedAudio
                     self.audioStatusNote = nil
-                    self.screenOff = false
-                    self.screenOffMethod = nil
                     self.state = .connected
                     self.onAuthenticated?(connectedHost, connectedPort)
                 }
             } else {
+                diagnosticLog.log(.error, "Auth FAILED (auth-result=0)")
                 failNonRetryableLocked("鉴权失败：配对 token 不正确")
                 return false
             }
 
         case .deviceInfo:
             if let info = try? JSONDecoder().decode(RemoteProtocol.DeviceInfo.self, from: payload) {
-                let crossHint = NetworkClassifier.daemonSharesLocalSubnetWhileRemote(
-                    targetHost: activeHost,
-                    localWifi: sessionLocalWifi,
-                    daemonLanIp: info.lanIp
+                let prevRoute = sessionRoute
+                let freshWifi = NetworkClassifier.currentWifiInterface()
+                sessionLocalWifi = freshWifi
+
+                let eval = NetworkClassifier.evaluatePostConnect(
+                    dialedHost: activeHost,
+                    localWifi: freshWifi,
+                    daemonLanIps: info.lanIps,
+                    legacyDaemonLanIp: info.lanIp
                 )
+                sessionRoute = eval.route
+
+                let routePref = ConnectionPreferences.loadSnapshot(for: eval.route)
+                let resolved = ResolvedSessionSettings.resolve(
+                    route: eval.route,
+                    routePref: routePref,
+                    sessionManual: sessionManualOverrides
+                )
+                let nextQuality = RemoteProtocol.VideoQuality(rawValue: resolved.qualityPreset) ?? .p720
+                let nextFps = RemoteProtocol.TargetFps.nearest(to: resolved.fps)
+                let nextAudio = resolved.audioEnabled
+
+                diagnosticLog.log(
+                    .detect,
+                    "Post-connect verdict=\(eval.route.label) (prev=\(prevRoute.label)), dialed=\(activeHost), en0=\(freshWifi?.displayText ?? "none"), daemonLanIps=\(eval.daemonLanIps), matched=\(eval.matchedDaemonLanIp ?? "none"), model=\(info.model) \(info.width)x\(info.height)@\(info.displayRefreshRate ?? 0)Hz locked=\(info.locked), summary=\(eval.summary); steps=[\(eval.steps.joined(separator: " | "))]"
+                )
+
+                if !initialSettingsDispatched {
+                    targetQuality = nextQuality
+                    targetFps = nextFps
+                    targetAudioEnabled = nextAudio
+                    diagnosticLog.log(.settings, "Post-connect resolved (\(eval.route.label)): \(resolved.diagnosticDescription)")
+                    dispatchInitialSettingsLocked(conn: conn, reason: "post-connect-verdict")
+                } else {
+                    // Fallback already sent preliminary settings (or rotation device-info arrived):
+                    // upgrade/update ONLY when resolved differs (never overriding manual selections!)
+                    let videoChanged = (nextQuality != targetQuality) || (nextFps != targetFps)
+                    let audioChanged = (nextAudio != targetAudioEnabled)
+                    if videoChanged {
+                        targetQuality = nextQuality
+                        targetFps = nextFps
+                        let qualityFrame = RemoteProtocol.encodeSetQuality(nextQuality, fps: nextFps)
+                        conn.send(content: qualityFrame, completion: .contentProcessed { _ in })
+                        diagnosticLog.log(.settings, "Post-connect upgraded video (\(eval.route.label)): \(resolved.diagnosticDescription)")
+                    }
+                    if audioChanged {
+                        targetAudioEnabled = nextAudio
+                        audioPlayer.setMuted(!nextAudio)
+                        if !nextAudio {
+                            audioPlayer.stop()
+                        }
+                        let audioFrame = RemoteProtocol.encodeSetAudio(nextAudio)
+                        conn.send(content: audioFrame, completion: .contentProcessed { _ in })
+                        diagnosticLog.log(.settings, "Post-connect updated audio (\(eval.route.label)): audio=\(nextAudio ? "ON" : "OFF")")
+                    }
+                }
+
+                let upgradedFromNonLan = (eval.route == .sameLan)
+                    && (eval.matchedDaemonLanIp != nil)
+                    && (eval.matchedDaemonLanIp != activeHost)
+
+                let reportedScreenOff = info.screenOff
+                let reportedScreenOffMethod = info.screenOffMethod
+                if let sOff = reportedScreenOff, !hasLoggedInitialScreenOff {
+                    hasLoggedInitialScreenOff = true
+                    diagnosticLog.log(.screenOff, "Daemon initial device-info screenOff=\(sOff) method=\(reportedScreenOffMethod ?? "none")")
+                }
+
+                let appliedQ = targetQuality
+                let appliedF = targetFps
+                let appliedA = targetAudioEnabled
                 updateUI {
                     self.deviceInfo = info
-                    self.sameLanCrossCheckHint = crossHint
+                    self.activeRoute = eval.route
+                    self.routeIsPreliminary = false
+                    self.sameLanUpgradedFromNonLanDial = upgradedFromNonLan
+                    self.lastRouteEvaluation = eval
+                    self.lastDaemonLanIps = eval.daemonLanIps
+                    self.activeQuality = appliedQ
+                    self.activeFps = appliedF
+                    self.audioEnabled = appliedA
+                    if let sOff = reportedScreenOff {
+                        self.screenOff = sOff
+                        self.screenOffMethod = reportedScreenOffMethod
+                    }
                 }
             }
 
@@ -535,6 +698,7 @@ final class ConnectionManager: ObservableObject {
                let sps = Data(base64Encoded: cfg.sps),
                let pps = Data(base64Encoded: cfg.pps) {
                 videoDecoder.configure(sps: sps, pps: pps, width: cfg.width, height: cfg.height)
+                diagnosticLog.log(.settings, "Daemon video-config: \(cfg.codec) \(cfg.width)x\(cfg.height) @\(cfg.fps ?? 0)fps")
                 updateUI {
                     self.videoConfig = cfg
                     if let reportedFps = cfg.fps, reportedFps > 0 {
@@ -570,6 +734,7 @@ final class ConnectionManager: ObservableObject {
                 if !st.enabled {
                     audioPlayer.stop()
                 }
+                diagnosticLog.log(.settings, "Daemon audio-state: enabled=\(st.enabled) ok=\(st.ok) detail=\(st.detail ?? "")")
                 updateUI {
                     self.audioEnabled = st.enabled
                     if !st.ok {
@@ -627,6 +792,7 @@ final class ConnectionManager: ObservableObject {
 
         case .screenOffState:
             if let st = try? JSONDecoder().decode(RemoteProtocol.ScreenOffState.self, from: payload) {
+                diagnosticLog.log(.screenOff, "Daemon screen-off-state: off=\(st.off) method=\(st.method) ok=\(st.ok) detail=\(st.detail ?? "")")
                 updateUI {
                     self.screenOff = st.off
                     self.screenOffMethod = st.method
@@ -641,6 +807,18 @@ final class ConnectionManager: ObservableObject {
             lastPongDate = Date()
             if let seq = RemoteProtocol.parseUInt32BE(payload), let sentAt = pendingPings.removeValue(forKey: seq) {
                 let rtt = max(0, Int((Date().timeIntervalSince(sentAt) * 1000.0).rounded()))
+                pongSampleCount += 1
+                let significantJump = (lastLoggedRttMs >= 0) && (abs(rtt - lastLoggedRttMs) >= 30)
+                if pongSampleCount <= 3 || pongSampleCount % 5 == 0 || significantJump {
+                    lastLoggedRttMs = rtt
+                    diagnosticLog.log(
+                        .rtt,
+                        String(
+                            format: "RTT=%dms (seq=%u, route=%@, fps=%.1f, bitrate=%.2fMbps)",
+                            rtt, seq, sessionRoute.label, latestStatsFps, latestStatsMbps
+                        )
+                    )
+                }
                 updateUI {
                     self.pingRttMs = rtt
                 }
@@ -660,6 +838,8 @@ final class ConnectionManager: ObservableObject {
         lastPongDate = Date()
         windowFrames = 0
         windowBytes = 0
+        latestStatsFps = 0
+        latestStatsMbps = 0
         windowStartDate = Date()
 
         let ping = DispatchSource.makeTimerSource(queue: netQueue)
@@ -693,6 +873,8 @@ final class ConnectionManager: ObservableObject {
             let mbps = (Double(self.windowBytes) * 8.0) / dt / 1_000_000.0
             self.windowFrames = 0
             self.windowBytes = 0
+            self.latestStatsFps = fps
+            self.latestStatsMbps = mbps
             self.windowStartDate = now
             self.updateUI {
                 self.currentFps = fps
@@ -717,6 +899,7 @@ final class ConnectionManager: ObservableObject {
         cancelActiveConnectionLocked()
         audioPlayer.stop()
         manualDisconnect = true
+        diagnosticLog.log(.error, "Non-retryable failure: \(message)")
         updateUI {
             self.lastError = message
             self.state = .failed(message)
@@ -748,6 +931,7 @@ final class ConnectionManager: ObservableObject {
         reconnectAttempt += 1
         let delay = min(15, 1 << min(reconnectAttempt - 1, 4))
         let attemptSnapshot = reconnectAttempt
+        diagnosticLog.log(.session, "Disconnected (\(reason)); scheduling reconnect #\(attemptSnapshot) in \(delay)s")
 
         updateUI {
             self.lastError = reason

@@ -1,10 +1,21 @@
 import SwiftUI
 import UIKit
 
+private struct ToolbarSizePreferenceKey: PreferenceKey {
+    static var defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next.width > 1 && next.height > 1 {
+            value = next
+        }
+    }
+}
+
 /// Full-screen 月遥 (YueYao) remote control session:
-/// aspect-fit H.264 video, true multi-touch UIKit overlay, top-left stats capsule with route badge,
-/// frosted-glass bottom capsule toolbar, quick text-commit & bidirectional clipboard bar,
-/// unified control panel (quality/fps/audio/pseudo-off/stats/clipboard), haptics, and portrait/landscape adaptation.
+/// aspect-fit H.264 video, true multi-touch UIKit overlay, top-left stats capsule with real post-connect
+/// route verdict badge, draggable edge-snapping frosted toolbar & collapsed moon ball (remembered per
+/// orientation), quick text-commit & bidirectional clipboard bar, unified control panel (quality/fps/audio/
+/// persistent pseudo-off/stats/diagnostic log/clipboard), haptics, and portrait/landscape adaptation.
 struct RemoteControlView: View {
     @ObservedObject var connection: ConnectionManager
     var onManualQualitySelected: ((RemoteProtocol.VideoQuality) -> Void)?
@@ -15,10 +26,18 @@ struct RemoteControlView: View {
     @State private var toolbarCollapsed = false
     @State private var showingControlPanel = false
     @State private var showingTextBar = false
+    @State private var showingDiagnosticLog = false
     @State private var draftText = ""
     @State private var pulseMoon = false
     @FocusState private var textFieldFocused: Bool
     @AppStorage("remote15.showStatsOverlay") private var showStatsOverlay = true
+
+    // Draggable toolbar & moon-ball state (persisted per orientation)
+    @State private var savedToolbarPosition: SavedToolbarPosition = .defaultPortrait
+    @State private var toolbarDragOffset: CGSize = .zero
+    @State private var isDraggingToolbar = false
+    @State private var toolbarMeasuredSize: CGSize = .zero
+    @State private var loadedOrientationLandscape: Bool? = nil
 
     private var androidWidth: CGFloat {
         CGFloat(connection.deviceInfo?.width ?? 1200)
@@ -31,6 +50,28 @@ struct RemoteControlView: View {
     var body: some View {
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
+            let containerSize = ToolbarSize(width: Double(geo.size.width), height: Double(geo.size.height))
+            let safeInsets = ToolbarInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
+            let itemSize = resolvedToolbarSize(isLandscape: isLandscape)
+            let dockedCenter = ToolbarLayoutMath.center(
+                for: savedToolbarPosition,
+                container: containerSize,
+                insets: safeInsets,
+                itemSize: itemSize,
+                margin: 6
+            )
+            let liveCenter = isDraggingToolbar
+                ? ToolbarLayoutMath.clampPoint(
+                    ToolbarPoint(
+                        x: dockedCenter.x + Double(toolbarDragOffset.width),
+                        y: dockedCenter.y + Double(toolbarDragOffset.height)
+                    ),
+                    container: containerSize,
+                    insets: safeInsets,
+                    itemSize: itemSize,
+                    margin: 6
+                )
+                : dockedCenter
 
             ZStack {
                 Color.black.ignoresSafeArea()
@@ -62,6 +103,8 @@ struct RemoteControlView: View {
                         }
                 }
 
+                // Top stats overlay, alert banners, and modal panels (kept clear of floating toolbar edge)
+                let bottomClearance: CGFloat = savedToolbarPosition.edge == .bottom ? 62 : 12
                 VStack(spacing: 8) {
                     topOverlayBar
                     alertBanners
@@ -70,26 +113,59 @@ struct RemoteControlView: View {
                     if showingTextBar {
                         textAndClipboardPanel(isLandscape: isLandscape)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
+                            .padding(.bottom, bottomClearance)
                     }
 
                     if showingControlPanel {
-                        unifiedControlPanel(isLandscape: isLandscape, maxHeight: geo.size.height * 0.72)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-
-                    HStack {
-                        if toolbarCollapsed {
-                            Spacer()
-                        }
-                        frostedToolbar(isLandscape: isLandscape)
+                        unifiedControlPanel(isLandscape: isLandscape, maxHeight: geo.size.height * 0.70)
+                            .transition(.scale(scale: 0.95).combined(with: .opacity))
+                            .padding(.bottom, bottomClearance)
                     }
                 }
                 .padding(.horizontal, isLandscape ? 20 : 12)
                 .padding(.bottom, isLandscape ? 6 : 10)
+
+                // Draggable & edge-snapping floating toolbar / collapsed moon ball
+                floatingToolbarOverlay(
+                    isLandscape: isLandscape,
+                    containerSize: containerSize,
+                    safeInsets: safeInsets,
+                    itemSize: itemSize,
+                    dockedCenter: dockedCenter
+                )
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: ToolbarSizePreferenceKey.self, value: proxy.size)
+                    }
+                )
+                .scaleEffect(isDraggingToolbar ? (toolbarCollapsed ? 1.08 : 1.025) : 1.0)
+                .position(x: CGFloat(liveCenter.x), y: CGFloat(liveCenter.y))
+                .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.82), value: isDraggingToolbar)
+            }
+            .coordinateSpace(name: "remoteRoot")
+            .onPreferenceChange(ToolbarSizePreferenceKey.self) { newSize in
+                if newSize.width > 1 && newSize.height > 1 {
+                    toolbarMeasuredSize = newSize
+                }
+            }
+            .onAppear {
+                syncToolbarOrientation(isLandscape: isLandscape)
+            }
+            .onChange(of: isLandscape) { newIsLandscape in
+                syncToolbarOrientation(isLandscape: newIsLandscape)
             }
         }
         .preferredColorScheme(.dark)
         .statusBarHidden(false)
+        .sheet(isPresented: $showingDiagnosticLog) {
+            DiagnosticLogView(
+                logStore: connection.diagnosticLog,
+                liveWifi: NetworkClassifier.currentWifiInterface(),
+                lastDialedHost: connection.lastDialedHost,
+                lastDaemonLanIps: connection.lastDaemonLanIps,
+                lastVerdictText: connection.lastRouteEvaluation?.summary ?? connection.activeRoute.label
+            )
+        }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) {
@@ -101,6 +177,292 @@ struct RemoteControlView: View {
         }
     }
 
+    private func syncToolbarOrientation(isLandscape: Bool) {
+        if loadedOrientationLandscape != isLandscape {
+            loadedOrientationLandscape = isLandscape
+            isDraggingToolbar = false
+            toolbarDragOffset = .zero
+            savedToolbarPosition = ToolbarPositionStore.load(isLandscape: isLandscape)
+        }
+    }
+
+    private func resolvedToolbarSize(isLandscape: Bool) -> ToolbarSize {
+        if toolbarMeasuredSize.width > 10 && toolbarMeasuredSize.height > 10 {
+            return ToolbarSize(width: Double(toolbarMeasuredSize.width), height: Double(toolbarMeasuredSize.height))
+        }
+        if toolbarCollapsed {
+            return ToolbarSize(width: 48, height: 48)
+        }
+        return ToolbarSize(width: isLandscape ? 378 : 344, height: 46)
+    }
+
+    private func finishToolbarDrag(
+        translation: CGSize,
+        isLandscape: Bool,
+        containerSize: ToolbarSize,
+        safeInsets: ToolbarInsets,
+        itemSize: ToolbarSize,
+        dockedCenter: ToolbarPoint
+    ) {
+        let released = ToolbarPoint(
+            x: dockedCenter.x + Double(translation.width),
+            y: dockedCenter.y + Double(translation.height)
+        )
+        let (snappedPos, _) = ToolbarLayoutMath.snapToNearestEdge(
+            center: released,
+            container: containerSize,
+            insets: safeInsets,
+            itemSize: itemSize,
+            margin: 6
+        )
+        ToolbarPositionStore.save(snappedPos, isLandscape: isLandscape)
+        YueYaoHaptics.light()
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+            savedToolbarPosition = snappedPos
+            toolbarDragOffset = .zero
+            isDraggingToolbar = false
+        }
+    }
+
+    @ViewBuilder
+    private func floatingToolbarOverlay(
+        isLandscape: Bool,
+        containerSize: ToolbarSize,
+        safeInsets: ToolbarInsets,
+        itemSize: ToolbarSize,
+        dockedCenter: ToolbarPoint
+    ) -> some View {
+        if toolbarCollapsed {
+            // Collapsed moon ball: unified DragGesture(minimumDistance: 0) with 12pt movement threshold
+            // guarantees crisp tap-to-expand (< 12pt) and conflict-free drag-to-any-edge (>= 12pt).
+            ZStack {
+                Circle()
+                    .fill(.ultraThinMaterial)
+                    .frame(width: 46, height: 46)
+                    .overlay(
+                        Circle().stroke(
+                            isDraggingToolbar ? YueYaoTheme.warmGlow : YueYaoTheme.cardBorder,
+                            lineWidth: isDraggingToolbar ? 1.5 : 0.9
+                        )
+                    )
+                    .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
+                Image(systemName: "moon.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(YueYaoTheme.warmGlow)
+            }
+            .contentShape(Circle())
+            .accessibilityLabel("展开工具栏（拖动可停靠任意边缘）")
+            .accessibilityAddTraits(.isButton)
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("remoteRoot"))
+                    .onChanged { value in
+                        if !isDraggingToolbar {
+                            if ToolbarLayoutMath.isDragTriggered(
+                                dx: Double(value.translation.width),
+                                dy: Double(value.translation.height),
+                                threshold: ToolbarLayoutMath.moonDragThreshold
+                            ) {
+                                isDraggingToolbar = true
+                                YueYaoHaptics.light()
+                                toolbarDragOffset = value.translation
+                            }
+                        } else {
+                            toolbarDragOffset = value.translation
+                        }
+                    }
+                    .onEnded { value in
+                        if isDraggingToolbar {
+                            finishToolbarDrag(
+                                translation: value.translation,
+                                isLandscape: isLandscape,
+                                containerSize: containerSize,
+                                safeInsets: safeInsets,
+                                itemSize: itemSize,
+                                dockedCenter: dockedCenter
+                            )
+                        } else {
+                            // Movement stayed below drag threshold -> crisp tap to expand
+                            YueYaoHaptics.light()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                toolbarCollapsed = false
+                            }
+                        }
+                    }
+            )
+        } else {
+            expandedFrostedToolbar(
+                isLandscape: isLandscape,
+                containerSize: containerSize,
+                safeInsets: safeInsets,
+                itemSize: itemSize,
+                dockedCenter: dockedCenter
+            )
+        }
+    }
+
+    private func expandedFrostedToolbar(
+        isLandscape: Bool,
+        containerSize: ToolbarSize,
+        safeInsets: ToolbarInsets,
+        itemSize: ToolbarSize,
+        dockedCenter: ToolbarPoint
+    ) -> some View {
+        let longPressThenDrag = LongPressGesture(minimumDuration: 0.28)
+            .sequenced(before: DragGesture(minimumDistance: 10, coordinateSpace: .named("remoteRoot")))
+            .onChanged { value in
+                switch value {
+                case .second(true, let drag):
+                    if !isDraggingToolbar {
+                        isDraggingToolbar = true
+                        YueYaoHaptics.light()
+                    }
+                    if let drag = drag {
+                        toolbarDragOffset = drag.translation
+                    }
+                default:
+                    break
+                }
+            }
+            .onEnded { value in
+                if case .second(true, let drag?) = value, isDraggingToolbar {
+                    finishToolbarDrag(
+                        translation: drag.translation,
+                        isLandscape: isLandscape,
+                        containerSize: containerSize,
+                        safeInsets: safeInsets,
+                        itemSize: itemSize,
+                        dockedCenter: dockedCenter
+                    )
+                } else if isDraggingToolbar {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+                        toolbarDragOffset = .zero
+                        isDraggingToolbar = false
+                    }
+                }
+            }
+
+        return HStack(spacing: isLandscape ? 11 : 7) {
+            // Dedicated drag handle: immediate drag (>= 8pt threshold), zero tap conflict with buttons
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(isDraggingToolbar ? YueYaoTheme.warmGlow : YueYaoTheme.textSecondary)
+                .frame(width: 24, height: 32)
+                .contentShape(Rectangle())
+                .accessibilityLabel("拖动工具栏")
+                .gesture(
+                    DragGesture(minimumDistance: ToolbarLayoutMath.handleDragThreshold, coordinateSpace: .named("remoteRoot"))
+                        .onChanged { value in
+                            if !isDraggingToolbar {
+                                isDraggingToolbar = true
+                                YueYaoHaptics.light()
+                            }
+                            toolbarDragOffset = value.translation
+                        }
+                        .onEnded { value in
+                            finishToolbarDrag(
+                                translation: value.translation,
+                                isLandscape: isLandscape,
+                                containerSize: containerSize,
+                                safeInsets: safeInsets,
+                                itemSize: itemSize,
+                                dockedCenter: dockedCenter
+                            )
+                        }
+                )
+
+            toolbarButton(systemImage: "chevron.backward", label: "返回", compact: !isLandscape) {
+                YueYaoHaptics.light()
+                connection.sendKeyPress(keyCode: RemoteProtocol.AndroidKeyCode.back)
+            }
+            toolbarButton(systemImage: "circle", label: "主页", compact: !isLandscape) {
+                YueYaoHaptics.light()
+                connection.sendKeyPress(keyCode: RemoteProtocol.AndroidKeyCode.home)
+            }
+            toolbarButton(systemImage: "square.on.square", label: "任务", compact: !isLandscape) {
+                YueYaoHaptics.light()
+                connection.sendKeyPress(keyCode: RemoteProtocol.AndroidKeyCode.appSwitch)
+            }
+            toolbarButton(
+                systemImage: "keyboard",
+                label: "输入",
+                tint: showingTextBar ? YueYaoTheme.warmGlow : YueYaoTheme.textPrimary,
+                compact: !isLandscape
+            ) {
+                YueYaoHaptics.light()
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    showingControlPanel = false
+                    showingTextBar.toggle()
+                }
+                if showingTextBar {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        textFieldFocused = true
+                    }
+                } else {
+                    textFieldFocused = false
+                }
+            }
+            toolbarButton(
+                systemImage: connection.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash",
+                label: connection.audioEnabled ? "有声" : "静音",
+                tint: connection.audioEnabled ? YueYaoTheme.warmGlow : YueYaoTheme.textSecondary,
+                compact: !isLandscape
+            ) {
+                YueYaoHaptics.light()
+                let next = !connection.audioEnabled
+                connection.setAudioEnabled(next)
+                onManualAudioSelected?(next)
+            }
+            toolbarButton(
+                systemImage: "slider.horizontal.3",
+                label: "控制",
+                tint: showingControlPanel ? YueYaoTheme.warmGlow : YueYaoTheme.textPrimary,
+                compact: !isLandscape
+            ) {
+                YueYaoHaptics.medium()
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    showingTextBar = false
+                    textFieldFocused = false
+                    showingControlPanel.toggle()
+                }
+            }
+            toolbarButton(systemImage: "xmark.circle", label: "断开", tint: YueYaoTheme.coralAccent, compact: !isLandscape) {
+                YueYaoHaptics.warning()
+                showingControlPanel = false
+                showingTextBar = false
+                connection.disconnect()
+                onClose()
+            }
+
+            Button {
+                YueYaoHaptics.light()
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                    showingControlPanel = false
+                    showingTextBar = false
+                    textFieldFocused = false
+                    toolbarCollapsed = true
+                }
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(YueYaoTheme.textPrimary.opacity(0.85))
+                    .frame(width: 26, height: 28)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("收起工具栏")
+        }
+        .padding(.horizontal, isLandscape ? 12 : 9)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule().stroke(
+                isDraggingToolbar ? YueYaoTheme.warmGlow : YueYaoTheme.cardBorder,
+                lineWidth: isDraggingToolbar ? 1.4 : 0.9
+            )
+        )
+        .shadow(color: .black.opacity(0.38), radius: 12, y: 4)
+        .simultaneousGesture(longPressThenDrag)
+    }
+
     @ViewBuilder
     private var topOverlayBar: some View {
         HStack {
@@ -109,7 +471,7 @@ struct RemoteControlView: View {
                     Circle()
                         .fill(statusColor)
                         .frame(width: 7, height: 7)
-                    Text(connection.activeRoute.label)
+                    Text(connection.routeIsPreliminary ? "预判·\(connection.activeRoute.label)" : connection.activeRoute.label)
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(routeColor)
                         .padding(.horizontal, 5)
@@ -384,7 +746,7 @@ struct RemoteControlView: View {
                     Label("月遥控制面板", systemImage: "moon.stars.fill")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(YueYaoTheme.moonCream)
-                    Text(connection.activeRoute.label)
+                    Text(connection.routeIsPreliminary ? "预判·\(connection.activeRoute.label)" : connection.activeRoute.label)
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(routeColor)
                         .padding(.horizontal, 7)
@@ -402,17 +764,17 @@ struct RemoteControlView: View {
                     }
                 }
 
-                if connection.sameLanCrossCheckHint {
+                if connection.sameLanUpgradedFromNonLanDial {
                     HStack(spacing: 6) {
-                        Image(systemName: "info.circle.fill")
+                        Image(systemName: "checkmark.seal.fill")
                             .font(.caption2)
-                            .foregroundStyle(YueYaoTheme.warmGlow)
-                        Text("检测到安卓设备与本机在同一 Wi-Fi 子网，改用局域网 IP 直连可获得原画 120fps 低延迟。")
+                            .foregroundStyle(Color(red: 0.42, green: 0.90, blue: 0.62))
+                        Text("已核验双方在同一 Wi-Fi 子网，自动按「同局域网」策略生效。")
                             .font(.caption2)
                             .foregroundStyle(YueYaoTheme.textSecondary)
                     }
                     .padding(8)
-                    .background(YueYaoTheme.warmGlow.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Color(red: 0.42, green: 0.90, blue: 0.62).opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
                 // Quality tier pills
@@ -535,7 +897,7 @@ struct RemoteControlView: View {
                     }
                 }
 
-                // Unified Toggles: Audio, Pseudo-off, Stats Overlay
+                // Unified Toggles: Audio, Persistent Pseudo-off, Stats Overlay
                 VStack(spacing: 10) {
                     panelToggleRow(
                         icon: connection.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
@@ -553,8 +915,10 @@ struct RemoteControlView: View {
 
                     panelToggleRow(
                         icon: connection.screenOff ? "moon.fill" : "moon",
-                        title: "手机伪熄屏",
-                        subtitle: connection.screenOff ? "已熄屏（\(connection.screenOffMethod ?? "已生效")）" : "关闭手机背光继续操控",
+                        title: "手机伪熄屏（持久保持）",
+                        subtitle: connection.screenOff
+                            ? "已熄屏（\(connection.screenOffMethod ?? "已生效") · 断开后保持）"
+                            : "关闭手机背光，断开重连后仍保持熄屏",
                         isOn: Binding(
                             get: { connection.screenOff },
                             set: { newVal in
@@ -578,15 +942,29 @@ struct RemoteControlView: View {
                     )
                 }
 
-                // Quick Actions
-                HStack(spacing: 10) {
+                // Quick Actions: Keyframe, Diagnostic Log, Disconnect
+                HStack(spacing: 8) {
                     Button {
                         YueYaoHaptics.light()
                         connection.requestKeyframe()
                     } label: {
-                        Label("刷新关键帧", systemImage: "arrow.clockwise")
+                        Label("关键帧", systemImage: "arrow.clockwise")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(YueYaoTheme.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        YueYaoHaptics.light()
+                        showingControlPanel = false
+                        showingDiagnosticLog = true
+                    } label: {
+                        Label("诊断日志", systemImage: "doc.text.magnifyingglass")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(YueYaoTheme.warmGlow)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 9)
                             .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
@@ -600,7 +978,7 @@ struct RemoteControlView: View {
                         connection.disconnect()
                         onClose()
                     } label: {
-                        Label("断开连接", systemImage: "power")
+                        Label("断开", systemImage: "power")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
@@ -652,112 +1030,22 @@ struct RemoteControlView: View {
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    private func frostedToolbar(isLandscape: Bool) -> some View {
-        HStack(spacing: isLandscape ? 12 : 9) {
-            if !toolbarCollapsed {
-                toolbarButton(systemImage: "chevron.backward", label: "返回") {
-                    YueYaoHaptics.light()
-                    connection.sendKeyPress(keyCode: RemoteProtocol.AndroidKeyCode.back)
-                }
-                toolbarButton(systemImage: "circle", label: "主页") {
-                    YueYaoHaptics.light()
-                    connection.sendKeyPress(keyCode: RemoteProtocol.AndroidKeyCode.home)
-                }
-                toolbarButton(systemImage: "square.on.square", label: "任务") {
-                    YueYaoHaptics.light()
-                    connection.sendKeyPress(keyCode: RemoteProtocol.AndroidKeyCode.appSwitch)
-                }
-                toolbarButton(
-                    systemImage: "keyboard",
-                    label: "输入",
-                    tint: showingTextBar ? YueYaoTheme.warmGlow : YueYaoTheme.textPrimary
-                ) {
-                    YueYaoHaptics.light()
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        showingControlPanel = false
-                        showingTextBar.toggle()
-                    }
-                    if showingTextBar {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            textFieldFocused = true
-                        }
-                    } else {
-                        textFieldFocused = false
-                    }
-                }
-                toolbarButton(
-                    systemImage: connection.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash",
-                    label: connection.audioEnabled ? "有声" : "静音",
-                    tint: connection.audioEnabled ? YueYaoTheme.warmGlow : YueYaoTheme.textSecondary
-                ) {
-                    YueYaoHaptics.light()
-                    let next = !connection.audioEnabled
-                    connection.setAudioEnabled(next)
-                    onManualAudioSelected?(next)
-                }
-                toolbarButton(
-                    systemImage: "slider.horizontal.3",
-                    label: "控制",
-                    tint: showingControlPanel ? YueYaoTheme.warmGlow : YueYaoTheme.textPrimary
-                ) {
-                    YueYaoHaptics.medium()
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        showingTextBar = false
-                        textFieldFocused = false
-                        showingControlPanel.toggle()
-                    }
-                }
-                toolbarButton(systemImage: "xmark.circle", label: "断开", tint: YueYaoTheme.coralAccent) {
-                    YueYaoHaptics.warning()
-                    showingControlPanel = false
-                    showingTextBar = false
-                    connection.disconnect()
-                    onClose()
-                }
-            }
-
-            Button {
-                YueYaoHaptics.light()
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                    if !toolbarCollapsed {
-                        showingControlPanel = false
-                        showingTextBar = false
-                        textFieldFocused = false
-                    }
-                    toolbarCollapsed.toggle()
-                }
-            } label: {
-                Image(systemName: toolbarCollapsed ? "moon.fill" : "chevron.down")
-                    .font(.system(size: toolbarCollapsed ? 15 : 13, weight: .semibold))
-                    .foregroundStyle(toolbarCollapsed ? YueYaoTheme.warmGlow : YueYaoTheme.textPrimary.opacity(0.85))
-                    .frame(width: 28, height: 28)
-            }
-            .accessibilityLabel(toolbarCollapsed ? "展开工具栏" : "收起工具栏")
-        }
-        .padding(.horizontal, toolbarCollapsed ? 10 : 13)
-        .padding(.vertical, 7)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(
-            Capsule().stroke(YueYaoTheme.cardBorder, lineWidth: 0.9)
-        )
-        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
-    }
-
     private func toolbarButton(
         systemImage: String,
         label: String,
         tint: Color = YueYaoTheme.textPrimary,
+        compact: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             VStack(spacing: 2) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: compact ? 14 : 15, weight: .medium))
                 Text(label)
                     .font(.system(size: 9, weight: .medium))
             }
             .foregroundStyle(tint)
-            .frame(minWidth: 31)
+            .frame(minWidth: compact ? 28 : 31)
         }
         .buttonStyle(.plain)
     }
