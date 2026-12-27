@@ -25,6 +25,8 @@ targets:
       path: Remote15/Info.plist
       properties:
         CFBundleDisplayName: 月遥
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
