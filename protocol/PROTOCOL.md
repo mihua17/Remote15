@@ -9,7 +9,7 @@ magic(2B, 0x52 0x31 'R1') + version(1B, =1) + type(1B) + length(4B, 大端, payl
 | 0x01 | hello | S→C | challenge(32B 随机) |
 | 0x02 | auth | C→S | HMAC-SHA256(token, challenge) 32B |
 | 0x03 | auth-result | S→C | 1B: 0=失败 1=成功 |
-| 0x04 | device-info | S→C | JSON: `model`, `width`, `height`, `rotation`, `locked`, 可选 `lanIp`, `lanPrefixLen`, `displayRefreshRate`, `targetFps`, `supportedFps` (`[30,60,90,120]`) |
+| 0x04 | device-info | S→C | JSON: `model`, `width`, `height`, `rotation`, `locked`, 可选 `lanIp`, `lanPrefixLen`, `lanIps`（wlan 私有 IPv4 数组，排除 Tailscale `100.x` 与回环）, `displayRefreshRate`, `targetFps`, `supportedFps` (`[30,60,90,120]`), `screenOff`(bool), `screenOffMethod`(string) |
 | 0x10 | video-config | S→C | JSON: `codec`, `width`, `height`, `sps`(base64), `pps`(base64), 可选 `fps` |
 | 0x11 | video-frame | S→C | ptsUs(8B 大端)+flags(1B, bit0=关键帧)+H.264 Annex-B 数据 |
 | 0x12 | audio-config | S→C | JSON: `codec`(`"aac-lc"`), `sampleRate`(`48000`), `channels`(`2`), `bitrateBps`(`128000`), 可选 `asc`(base64 AudioSpecificConfig) |
@@ -38,11 +38,13 @@ magic(2B, 0x52 0x31 'R1') + version(1B, =1) + type(1B) + length(4B, 大端, payl
 - **480p (`480p`)**：`width=480`（小米 15 为 `480×1068`），`bitrateBps=2500000`（2.5 Mbps）
 - **帧率档位 (`30` / `60` / `90` / `120`)**：通过 `0x33 set-quality` 的 `fps` 字段或 `0x38 set-fps` 独立切换。服务端按新目标帧率配置 `MediaCodec`（`KEY_FRAME_RATE`、`KEY_MAX_FPS_TO_ENCODER`、`KEY_OPERATING_RATE` 及编码输出帧率节流兜底）并下发 `0x10 video-config` + `0x39 fps-state`。注：静止画面下 SurfaceFlinger 仅在画面变化或 `KEY_REPEAT_PREVIOUS_FRAME_AFTER` 触发时送帧，实测输出帧率自然低于目标上限属于正常省电/省带宽行为。
 
-### 连接分类与默认策略
-- **同局域网**：目标主机为 RFC1918 私有 IPv4 且与 iPhone `en0` Wi-Fi 处于同一子网 → 默认 **原画 + 120 fps + 音频开启**。
-- **远程**：Tailscale `100.x`、不同子网私有地址、域名或无 Wi-Fi 接口 → 默认 **720p + 60 fps + 音频关闭**。
+### 连接分类与默认策略（v0.3.1 真同局域网判定）
+- **连接前预判**：按拨号主机与 iPhone `en0` Wi-Fi 子网给出预判标签（`预判·同局域网` / `预判·远程`）。
+- **连接后真实判定**：收到服务端 `0x04 device-info` 后，将 iPhone `en0` IP + 子网掩码与服务端上报的 `lanIps`（兼容旧版 `lanIp`）逐项比对：
+  - 任一 `wlan` 私有地址与 `en0` 同子网 → **`同局域网`**（即使拨号地址是 Tailscale `100.x` 或域名）；自动模式下升级为 **原画 + 120 fps + 音频开启**。
+  - 不同子网（包括拨号了另一子网的局域网 IP）或无 Wi-Fi → **`远程`**；自动模式默认 **720p + 60 fps + 音频关闭**。
 - **偏好隔离**：同局域网与远程的手动偏好（画质、帧率、音频）独立记忆，手动选择始终覆盖自动策略，自动策略绝不覆盖已有手动选择。
-- **首帧直达**：服务端在发送 `auth-result(1)` + `device-info` 后短暂等待客户端首包 `set-quality`（最多 250ms），避免无谓先起 720p 编码器再立即重建。
+- **首帧直达**：服务端在发送 `auth-result(1)` + `device-info` + `screen-off-state` 后短暂等待客户端首包 `set-quality`（最多 250ms）；客户端在收到 `device-info` 完成真实链路判定后立即下发首包 `set-quality` 与 `set-audio`，避免无谓先起 720p 再重建。
 
 ## 多点触控规则（`0x20 touch`）
 - 每帧 10 字节：`action(1B: 0=down, 1=move, 2=up, 3=cancel)` + `pointerId(1B, 0..9)` + `x(4B BE float)` + `y(4B BE float)`。
@@ -58,12 +60,12 @@ magic(2B, 0x52 0x31 'R1') + version(1B, =1) + type(1B) + length(4B, 大端, payl
 - 启动成功后服务端先发送 `0x12 audio-config`（含 Base64 `asc`），随后连续推送 `0x13 audio-frame`，并通过 `0x37 audio-state` 回报当前状态。
 - 优雅降级：若设备/权限不支持 `REMOTE_SUBMIX` 或编码器初始化失败，服务端记录日志并下发 `audio-state(enabled=false, ok=false)`，继续正常推视频，绝不崩溃或中断会话。
 
-## 伪熄屏规则（`0x34` / `0x35`）
+## 伪熄屏规则（`0x34` / `0x35`，v0.3.1 持久化）
 - 服务端按可用权限降级选择实现：
   1. `sysfs`（root 身份）：读写 `/sys/class/backlight/*/brightness` 置 `0` 并记录原值以便恢复；
   2. `power-mode`（shell/root 均可尝试）：通过 `DisplayControl` + `SurfaceControl.setDisplayPowerMode(token, 0/2)` 开关物理屏供电；
   3. `framework-brightness`（兜底）：记录并恢复 `cmd display get-brightness` / `set-brightness 0`。
-- 安全兜底：客户端断开连接或守护进程退出时，若当前处于伪熄屏状态，服务端自动恢复屏幕亮度/供电，避免手机黑屏失联。
+- **会话独立与持久化（v0.3.1+）**：伪熄屏状态与客户端连接解耦——客户端断开或守护进程重启**不会**自动恢复亮屏。状态持久化到 `/data/local/tmp/remote15-screen-off.json`，守护启动时若持久化为 `off=true` 则重新应用伪熄屏；仅在收到显式 `0x34(0)` 恢复指令或检测到物理交互恢复硬件亮度时解除。无后台轮询写 0 循环，与手机 30 分钟空闲熄屏守护和平共存。连接建立时服务端立即通过 `device-info` 与 `0x35 screen-off-state` 同步当前伪熄屏状态。
 
 ## 规则
 - 握手顺序：hello → auth → auth-result → device-info → (可选客户端初始 set-quality) → video-config → video-frame…

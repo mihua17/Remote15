@@ -32,6 +32,7 @@ import javax.crypto.spec.SecretKeySpec;
  *   app_process -Djava.class.path=<jar> / com.dandan.remote15.daemon.Remote15Daemon <tokenFile> [port]
  */
 public final class Remote15Daemon {
+    public static final String VERSION = "0.3.1";
     private static final int DEFAULT_SHORT_SIDE = 720;
     private static final int DEFAULT_FPS = 60;
     private static final int DEFAULT_BITRATE_BPS = 6_000_000;
@@ -59,7 +60,8 @@ public final class Remote15Daemon {
         this.inputInjector = new InputInjector(deviceState);
         this.clipboardHelper = new ClipboardHelper();
         this.pseudoScreenOff = new PseudoScreenOff();
-        Runtime.getRuntime().addShutdownHook(new Thread(pseudoScreenOff::restoreIfNeeded, "remote15-shutdown"));
+        // v0.3.1: pseudo-off state is session-independent and persisted to disk;
+        // do NOT restore brightness on daemon exit/restart.
     }
 
     public static synchronized void log(String msg) {
@@ -136,11 +138,15 @@ public final class Remote15Daemon {
     }
 
     private void serve() throws IOException {
+        // Re-apply persisted pseudo-off state (if any) once on daemon startup
+        pseudoScreenOff.applyPersistedStateOnStart();
+
         DeviceState.DisplayInfoSnapshot snap = deviceState.query();
-        log("Starting Remote15 daemon on port " + port
+        log("Starting Remote15 daemon v" + VERSION + " on port " + port
                 + " (device=" + snap.model + " " + snap.width + "x" + snap.height
                 + " rot=" + snap.rotation + " hz=" + snap.displayRefreshRate
-                + " locked=" + snap.locked + " hasLanIp=" + (snap.lanIp != null) + ")");
+                + " locked=" + snap.locked + " lanIpCount=" + snap.lanIps.size()
+                + " screenOff=" + pseudoScreenOff.isOff() + ")");
 
         try (ServerSocket server = new ServerSocket()) {
             server.setReuseAddress(true);
@@ -218,15 +224,20 @@ public final class Remote15Daemon {
             }
             log("Auth OK (" + peer + ")");
 
-            // 3. Device info (includes daemon's own lanIp for cross-check + displayRefreshRate + supportedFps)
+            // 3. Device info (includes daemon's own wlan lanIps list + backward-compatible lanIp + persisted screenOff state)
             DeviceState.DisplayInfoSnapshot info = deviceState.query();
-            byte[] infoBytes = info.toJson(DEFAULT_FPS).toString().getBytes(StandardCharsets.UTF_8);
+            PseudoScreenOff.StateResult screenState = pseudoScreenOff.getCurrentState();
+            byte[] infoBytes = info.toJson(DEFAULT_FPS, screenState.off, screenState.method)
+                    .toString().getBytes(StandardCharsets.UTF_8);
             synchronized (writeLock) {
                 Protocol.writeFrame(out, Protocol.MSG_DEVICE_INFO, infoBytes);
+                // Sync current persisted pseudo-off state immediately so clients (incl. older clients) reflect truth on reconnect
+                Protocol.writeFrame(out, Protocol.MSG_SCREEN_OFF_STATE, screenState.toJsonBytes());
             }
             log("Sent device-info: " + info.model + " " + info.width + "x" + info.height
                     + " rot=" + info.rotation + " hz=" + info.displayRefreshRate
-                    + " locked=" + info.locked + " hasLanIp=" + (info.lanIp != null));
+                    + " locked=" + info.locked + " lanIpCount=" + info.lanIps.size()
+                    + " screenOff=" + screenState.off + " (" + screenState.method + ")");
 
             final ScreenEncoder.Listener encoderListener = new ScreenEncoder.Listener() {
                 @Override
@@ -322,7 +333,7 @@ public final class Remote15Daemon {
                 }
             }
             inputInjector.cancelAllTouches();
-            pseudoScreenOff.restoreIfNeeded();
+            // v0.3.1: pseudo-off is independent of client sessions; do NOT restore brightness on disconnect.
             try { socket.close(); } catch (IOException ignored) {}
             clientActive.set(false);
             log("Client cleaned up (" + peer + ")");

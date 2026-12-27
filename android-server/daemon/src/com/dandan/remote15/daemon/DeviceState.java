@@ -13,14 +13,32 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Enumeration;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 
 /**
  * Queries display geometry, rotation, refresh rate, device model, lockscreen state,
- * and local Wi-Fi LAN IPv4 address via Android system services.
+ * and local Wi-Fi LAN IPv4 addresses via Android system services.
  */
 public final class DeviceState {
     public static final int[] SUPPORTED_FPS_TIERS = new int[]{30, 60, 90, 120};
+
+    public static final class LanAddress {
+        public final String iface;
+        public final String ip;
+        public final int prefixLen;
+
+        public LanAddress(String iface, String ip, int prefixLen) {
+            this.iface = iface;
+            this.ip = ip;
+            this.prefixLen = prefixLen;
+        }
+    }
 
     public static final class DisplayInfoSnapshot {
         public final String model;
@@ -30,6 +48,7 @@ public final class DeviceState {
         public final boolean locked;
         public final String lanIp;
         public final int lanPrefixLen;
+        public final List<String> lanIps;
         public final int displayRefreshRate;
 
         public DisplayInfoSnapshot(
@@ -40,6 +59,7 @@ public final class DeviceState {
                 boolean locked,
                 String lanIp,
                 int lanPrefixLen,
+                List<String> lanIps,
                 int displayRefreshRate
         ) {
             this.model = model;
@@ -49,22 +69,35 @@ public final class DeviceState {
             this.locked = locked;
             this.lanIp = lanIp;
             this.lanPrefixLen = lanPrefixLen;
+            this.lanIps = lanIps != null ? Collections.unmodifiableList(new ArrayList<>(lanIps)) : Collections.emptyList();
             this.displayRefreshRate = displayRefreshRate;
         }
 
         public JSONObject toJson(int currentTargetFps) throws JSONException {
+            return toJson(currentTargetFps, null, null);
+        }
+
+        public JSONObject toJson(int currentTargetFps, Boolean screenOff, String screenOffMethod) throws JSONException {
             JSONObject obj = new JSONObject();
             obj.put("model", model);
             obj.put("width", width);
             obj.put("height", height);
             obj.put("rotation", rotation);
             obj.put("locked", locked);
+            // Backward-compatible primary LAN IPv4 + prefixLen
             if (lanIp != null && !lanIp.isEmpty()) {
                 obj.put("lanIp", lanIp);
                 if (lanPrefixLen > 0) {
                     obj.put("lanPrefixLen", lanPrefixLen);
                 }
             }
+            // Full wlan private IPv4 list (v0.3.1+; old clients ignore unknown fields)
+            JSONArray lanArr = new JSONArray();
+            for (String ip : lanIps) {
+                lanArr.put(ip);
+            }
+            obj.put("lanIps", lanArr);
+
             if (displayRefreshRate > 0) {
                 obj.put("displayRefreshRate", displayRefreshRate);
             }
@@ -76,6 +109,13 @@ public final class DeviceState {
                 fpsArr.put(f);
             }
             obj.put("supportedFps", fpsArr);
+
+            if (screenOff != null) {
+                obj.put("screenOff", screenOff.booleanValue());
+            }
+            if (screenOffMethod != null && !screenOffMethod.isEmpty()) {
+                obj.put("screenOffMethod", screenOffMethod);
+            }
             return obj;
         }
     }
@@ -172,20 +212,28 @@ public final class DeviceState {
             }
         }
         String model = Build.MODEL != null && !Build.MODEL.isEmpty() ? Build.MODEL : "android";
-        String[] lanInfo = detectLanIpv4();
-        String lanIp = lanInfo != null ? lanInfo[0] : null;
-        int lanPrefixLen = lanInfo != null ? Integer.parseInt(lanInfo[1]) : 0;
-        return new DisplayInfoSnapshot(model, width, height, rotation, isKeyguardLocked(), lanIp, lanPrefixLen, refreshRate);
+        List<LanAddress> lanAddrs = detectLanIpv4List();
+        String primaryIp = lanAddrs.isEmpty() ? null : lanAddrs.get(0).ip;
+        int primaryPrefix = lanAddrs.isEmpty() ? 0 : lanAddrs.get(0).prefixLen;
+        List<String> ipStrings = new ArrayList<>(lanAddrs.size());
+        for (LanAddress la : lanAddrs) {
+            ipStrings.add(la.ip);
+        }
+        return new DisplayInfoSnapshot(
+                model, width, height, rotation, isKeyguardLocked(),
+                primaryIp, primaryPrefix, ipStrings, refreshRate
+        );
     }
 
     /**
-     * Detects the device's primary Wi-Fi RFC1918 private IPv4 address (preferring wlan0).
-     * Excludes loopback, tun/Tailscale, and cellular interfaces.
+     * Collects the device's private RFC1918 IPv4 addresses on wlan interfaces (ordering wlan0 first,
+     * then other wlan* interfaces; falls back to eth* only if no wlan* private IPv4 exists).
+     * Explicitly excludes Tailscale 100.x / CGNAT, loopback 127.x, link-local 169.254.x,
+     * tun/wg/tailscale VPN interfaces, cellular (rmnet/ccmni), dummy, and p2p interfaces.
      */
-    private static String[] detectLanIpv4() {
-        String[] bestWlan0 = null;
-        String[] bestWlan = null;
-        String[] bestOther = null;
+    static List<LanAddress> detectLanIpv4List() {
+        List<LanAddress> wlanList = new ArrayList<>();
+        List<LanAddress> ethList = new ArrayList<>();
         try {
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
             while (ifaces != null && ifaces.hasMoreElements()) {
@@ -195,37 +243,89 @@ public final class DeviceState {
                 }
                 String name = nif.getName();
                 if (name == null) continue;
-                String lower = name.toLowerCase(java.util.Locale.US);
-                if (lower.startsWith("tun") || lower.startsWith("rmnet") || lower.startsWith("ccmni")
-                        || lower.startsWith("dummy") || lower.startsWith("p2p")) {
+                String lower = name.toLowerCase(Locale.US);
+                if (isExcludedInterface(lower)) {
+                    continue;
+                }
+                boolean isWlan = lower.startsWith("wlan");
+                boolean isEth = lower.startsWith("eth");
+                if (!isWlan && !isEth) {
                     continue;
                 }
                 for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
                     InetAddress addr = ia.getAddress();
                     if (!(addr instanceof Inet4Address)) continue;
+                    if (addr.isLoopbackAddress() || addr.isLinkLocalAddress()) continue;
                     byte[] b = addr.getAddress();
-                    if (!isRfc1918(b)) continue;
+                    if (!isAllowedLanIpv4(b)) continue;
                     String ipStr = addr.getHostAddress();
-                    String prefix = String.valueOf(ia.getNetworkPrefixLength());
-                    if ("wlan0".equals(lower)) {
-                        bestWlan0 = new String[]{ipStr, prefix};
-                    } else if (lower.startsWith("wlan") || lower.startsWith("eth")) {
-                        if (bestWlan == null) bestWlan = new String[]{ipStr, prefix};
+                    if (ipStr == null || ipStr.isEmpty()) continue;
+                    int prefix = ia.getNetworkPrefixLength();
+                    LanAddress entry = new LanAddress(lower, ipStr, prefix);
+                    if (isWlan) {
+                        wlanList.add(entry);
                     } else {
-                        if (bestOther == null) bestOther = new String[]{ipStr, prefix};
+                        ethList.add(entry);
                     }
                 }
             }
         } catch (Throwable ignored) {}
-        if (bestWlan0 != null) return bestWlan0;
-        if (bestWlan != null) return bestWlan;
-        return bestOther;
+
+        List<LanAddress> chosen = !wlanList.isEmpty() ? wlanList : ethList;
+        chosen.sort(new Comparator<LanAddress>() {
+            @Override
+            public int compare(LanAddress a, LanAddress b) {
+                int pa = ifacePriority(a.iface);
+                int pb = ifacePriority(b.iface);
+                if (pa != pb) return Integer.compare(pa, pb);
+                int nc = a.iface.compareTo(b.iface);
+                if (nc != 0) return nc;
+                return a.ip.compareTo(b.ip);
+            }
+        });
+
+        LinkedHashSet<String> seen = new LinkedHashSet<>();
+        List<LanAddress> deduped = new ArrayList<>(chosen.size());
+        for (LanAddress entry : chosen) {
+            if (seen.add(entry.ip)) {
+                deduped.add(entry);
+            }
+        }
+        return deduped;
     }
 
-    private static boolean isRfc1918(byte[] b) {
+    private static int ifacePriority(String lowerName) {
+        if ("wlan0".equals(lowerName)) return 0;
+        if (lowerName.startsWith("wlan")) return 1;
+        if ("eth0".equals(lowerName)) return 2;
+        return 3;
+    }
+
+    private static boolean isExcludedInterface(String lower) {
+        return lower.startsWith("lo")
+                || lower.startsWith("tun")
+                || lower.startsWith("tap")
+                || lower.startsWith("wg")
+                || lower.startsWith("tailscale")
+                || lower.startsWith("utun")
+                || lower.startsWith("rmnet")
+                || lower.startsWith("ccmni")
+                || lower.startsWith("dummy")
+                || lower.startsWith("p2p")
+                || lower.startsWith("swlan")
+                || lower.startsWith("ap");
+    }
+
+    /**
+     * Strictly allows RFC1918 private IPv4 only (10/8, 172.16/12, 192.168/16).
+     * Explicitly rejects Tailscale 100.x (including CGNAT 100.64/10), loopback 127.x, and link-local 169.254.x.
+     */
+    static boolean isAllowedLanIpv4(byte[] b) {
         if (b == null || b.length != 4) return false;
         int b0 = b[0] & 0xFF;
         int b1 = b[1] & 0xFF;
+        if (b0 == 100 || b0 == 127) return false;
+        if (b0 == 169 && b1 == 254) return false;
         if (b0 == 10) return true;
         if (b0 == 172 && b1 >= 16 && b1 <= 31) return true;
         if (b0 == 192 && b1 == 168) return true;
