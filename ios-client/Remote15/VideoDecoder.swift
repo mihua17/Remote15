@@ -232,7 +232,7 @@ final class VideoDecoder {
         }
 
         let copyStatus = avccData.withUnsafeBytes { rawBuf -> OSStatus in
-            guard let base = rawBuf.baseAddress else { return kCMBlockBufferParamErr }
+            guard let base = rawBuf.baseAddress else { return OSStatus(-1) }
             return CMBlockBufferReplaceDataBytes(
                 with: base,
                 blockBuffer: block,
