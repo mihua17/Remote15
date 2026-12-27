@@ -47,6 +47,7 @@ final class ConnectionManager: ObservableObject {
     @Published private(set) var lastError: String?
 
     let videoDecoder = VideoDecoder()
+    var onAuthenticated: ((String, UInt16) -> Void)?
 
     private let netQueue = DispatchQueue(label: "com.dandan.remote15.network", qos: .userInteractive)
     private var connection: NWConnection?
@@ -325,9 +326,12 @@ final class ConnectionManager: ObservableObject {
                 startPingTimerLocked(conn: conn, gen: gen)
                 let reqKf = RemoteProtocol.encodeFrame(type: .requestKeyframe)
                 conn.send(content: reqKf, completion: .contentProcessed { _ in })
+                let connectedHost = activeHost
+                let connectedPort = activePort
                 updateUI {
                     self.lastError = nil
                     self.state = .connected
+                    self.onAuthenticated?(connectedHost, connectedPort)
                 }
             } else {
                 failNonRetryableLocked("鉴权失败：配对 token 不正确")

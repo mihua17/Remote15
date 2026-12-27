@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// Connection entry screen with persisted host/port (UserDefaults) and pairing token (Keychain).
+/// Connection entry screen with persisted host/port (UserDefaults), host history, and pairing token (Keychain).
 struct ContentView: View {
     @StateObject private var connection = ConnectionManager()
+    @StateObject private var historyStore = ConnectionHistoryStore()
 
     @State private var host: String = ConnectionPreferences.loadHost()
     @State private var portText: String = ConnectionPreferences.loadPort()
@@ -81,18 +82,83 @@ struct ContentView: View {
                     }
                 }
 
+                if !historyStore.entries.isEmpty {
+                    Section {
+                        ForEach(historyStore.entries) { entry in
+                            Button {
+                                host = entry.host
+                                portText = String(entry.port)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(entry.host)
+                                            .font(.body.monospaced())
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text("端口 \(entry.port)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(entry.tag.rawValue)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(tagColor(for: entry.tag))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(tagColor(for: entry.tag).opacity(0.14), in: Capsule())
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .onDelete { offsets in
+                            historyStore.delete(at: offsets)
+                        }
+                    } header: {
+                        HStack {
+                            Text("历史连接")
+                            Spacer()
+                            Button("清空", role: .destructive) {
+                                historyStore.clearAll()
+                            }
+                            .font(.caption)
+                            .textCase(nil)
+                        }
+                    }
+                }
+
                 Section("说明") {
-                    Text("主机与端口保存在本地设置，配对 token 保存在 iOS Keychain。手机锁定时仅显示锁定状态，解锁后自动恢复控制。")
+                    Text("主机与历史记录保存在本地设置，配对 token 仅保存在 iOS Keychain。手机锁定时仅显示锁定状态，解锁后自动恢复控制。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("Remote15")
+            .onAppear {
+                bindAuthHistoryCallback()
+            }
             .fullScreenCover(isPresented: $showingRemote) {
                 RemoteControlView(connection: connection) {
                     showingRemote = false
                 }
             }
+        }
+    }
+
+    private func tagColor(for tag: ConnectionHistoryEntry.HostTag) -> Color {
+        switch tag {
+        case .lan:
+            return .blue
+        case .tailscale:
+            return .purple
+        case .host:
+            return .secondary
+        }
+    }
+
+    private func bindAuthHistoryCallback() {
+        connection.onAuthenticated = { [historyStore] connectedHost, connectedPort in
+            historyStore.record(host: connectedHost, port: connectedPort)
         }
     }
 
@@ -103,6 +169,7 @@ struct ContentView: View {
 
         ConnectionPreferences.save(host: cleanHost, port: port)
         KeychainHelper.saveToken(cleanToken)
+        bindAuthHistoryCallback()
 
         showingRemote = true
         connection.connect(host: cleanHost, port: port, token: cleanToken)
