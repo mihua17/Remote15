@@ -212,4 +212,31 @@ iOS 端连接前按网段自动选择默认画质（局域网 `192.168.`/`10.`/`
 - 模块包产物：`android-server/magisk-module/build/remote15-ksu-module.zip`（`22,358` bytes，内置 `module.prop`、`service.sh` `0755` 与 `remote15-daemon.jar`）。
 - 设备部署状态：因 `adb shell` 无 `/data/adb/modules` 写权限（`Permission denied`），已将模块包推送并校验至手机 **`/sdcard/Download/remote15-ksu-module.zip`**，未重启手机。在 **KernelSU 管理器 → 模块 → 从本地安装** 刷入后，将于下次自然重启时自动验证开机自启与 root `sysfs` 伪熄屏。
 
+---
+
+## 9. 音频流、仓库更名（月遥 YueYao）与 iOS UI/UX 升级
+
+### 9.1 系统音频流实测（`0x12`/`0x13`/`0x36`/`0x37`）
+
+- 协议与实现：安卓端 `AudioCaptureEncoder` + `FakeShellContext`（`AudioRecord` `REMOTE_SUBMIX`, 48 kHz 立体声 PCM16 → `MediaCodec` AAC-LC ~128 kbps；异常自动优雅降级为纯视频）；iOS 端 `AudioPlayer`（`AVAudioEngine` + `AVAudioConverter`，约 64 ms 预缓冲 / 256 ms 上限，配合视频 `ptsUs` 做粗粒度音画同步，音量跟随系统）。
+- 6s 局域网实测（`python tools/test_client.py --host <phone-ip> --port 28183 --token-file .local-token --seconds 6 --audio --request-keyframe`，通话进行中未播放任何测试音）：
+  - `audio-state`: `enabled=True, ok=True, detail=streaming`
+  - `audio-config`: `codec=aac-lc, sampleRate=48000, channels=2, bitrateBps=128000, asc=2B (EZA=)`
+  - 音频统计：`277` 帧 / `5.90s`（`46.92 pkt/s`），`128.12 kbps`（`94,549` bytes），AU 帧长 `341–342B`
+  - 音频 PCM 能量：`pcmChunks=278, peak=0, rms=0.00`（实测期间手机正处于 `USAGE_VOICE_COMMUNICATION` 视频通话且无 `USAGE_MEDIA` 媒体播放，静音符合预期，未干扰通话）
+  - 同期视频推流：`356/356` 有效 Annex-B 帧（`59.21 fps`, `1.30 Mbps`, avg RTT `3.38 ms`），音画并行稳定无卡顿。
+
+### 9.2 仓库更名与主工作区迁移
+
+- GitHub 仓库已由 `mihua17/Remote15` 更名为 **`mihua17/YueYao`**（保持 `PUBLIC`，旧 URL 自动 301 跳转至新地址）。
+- CI 工作流 `.github/workflows/build-ios.yml` 保持仅 `workflow_dispatch` 手动触发，artifact 名称更新为 **`YueYao-unsigned-ipa`**（内含 `YueYao.ipa`）。
+- **主工作区**：`D:\antigravity\YueYao`（已同步 `.local-token`，被 `.gitignore` 排除）；旧目录 `D:\antigravity\Remote15` 保留为备份。
+
+### 9.3 iOS UI/UX 升级
+
+- 视觉主题（`Theme.swift`）：沿用图标深海夜蓝 + 暖橙光晕 + 弯月奶油金配色。
+- 连接页（`ContentView.swift`）：发光图标品牌头、卡片式主机历史（带局域网/Tailscale 标签、点选回填与原生左滑删除）、画质与音频默认策略选择（局域网默认原画+开启音频，非局域网默认 720p+静音，手动偏好持久化）、动效连接状态。
+- 遥控页（`RemoteControlView.swift`）：底部磨砂玻璃胶囊工具栏、统一控制面板（画质/音频/伪熄屏/性能统计/刷新关键帧/断开集中管理）、关键操作触觉反馈、脉冲弯月重连横幅、横竖屏自适应布局。
+
+
 
