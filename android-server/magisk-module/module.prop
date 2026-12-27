@@ -1,0 +1,6 @@
+id=remote15
+name=Remote15 Server
+version=0.1.0-skeleton
+versionCode=1
+author=dandan
+description=iPhone remote control server for Xiaomi 15 (skeleton, not deployed)

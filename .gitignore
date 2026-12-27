@@ -1,0 +1,10 @@
+*.iml
+.gradle/
+build/
+local.properties
+DerivedData/
+*.ipa
+.DS_Store
+# 配对 token 绝不进仓库
+token.txt
+*.keystore

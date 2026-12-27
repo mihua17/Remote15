@@ -1,0 +1,17 @@
+# XcodeGen 工程定义：xcodegen generate 后用 Xcode 打开，或 CI 里生成后打包未签名 IPA
+name: Remote15
+options:
+  bundleIdPrefix: com.dandan
+targets:
+  Remote15:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [Remote15]
+    info:
+      path: Remote15/Info.plist
+      properties:
+        UILaunchStoryboardName: ""
+        NSLocalNetworkUsageDescription: "连接小米 15 进行远程控制"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true

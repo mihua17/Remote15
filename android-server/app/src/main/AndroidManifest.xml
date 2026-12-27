@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 骨架：守护进程以 root 身份由 KernelSU 模块 service.sh 拉起，
+     本 APK 主要承载代码与配置界面；抓屏/注入走系统级接口，不声明普通权限凑数。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="Remote15 Server" android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name=".RemoteService" android:exported="false" />
+    </application>
+</manifest>

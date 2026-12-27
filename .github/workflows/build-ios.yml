@@ -1,0 +1,21 @@
+name: build-ios-unsigned
+# 与 Coda 同款思路：CI 出未签名 IPA，蛋蛋自签安装。骨架，Phase 1 在仓库里调通。
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        working-directory: ios-client
+        run: xcodegen generate
+      - name: Build unsigned
+        working-directory: ios-client
+        run: |
+          xcodebuild -project Remote15.xcodeproj -scheme Remote15 \
+            -configuration Release -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO build
+      # TODO(Phase1): 打包 .app 为 IPA 并上传 artifact
