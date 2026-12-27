@@ -183,3 +183,33 @@ ping/pong: 3/3 ok (avg RTT 13.69 ms)
 - **尚未包含文本输入与剪贴板 UI**：iOS 端 M2 聚焦画面硬解 + 触摸 + 返回/主页/多任务键，键盘文本（`0x22`）与剪贴板同步（`0x23`）留待 Phase 2。
 - **横竖屏动态切换**：当前连接按初始方向初始化渲染与坐标映射，连接中途旋转自适应留待 Phase 2。
 
+---
+
+## 8. 优化轮实测记录（画质切换 + 正式名「月遥」+ 自启模块 + 伪熄屏 + 统计浮层）
+
+### 8.1 动态画质切换实测（`0x33 set-quality`）
+
+在小米 15 上通过 `python tools/test_client.py --host <phone-ip> --port 28183 --token-file .local-token --quality-sequence native,720p,480p --tier-seconds 4` 单会话内连续切换三档，共接收 `731/731` 有效 Annex-B 帧，零断线：
+
+- **原画 (`1200×2670`, 14 Mbps 上限)**：`239` 帧 (`kf=2`) / `4.03s` → **`59.26 fps`**, **`4.66 Mbps`**（`sps=19B pps=5B`）
+- **720p (`720×1602`, 6 Mbps 上限)**：`237` 帧 (`kf=2`) / `4.02s` → **`58.98 fps`**, **`1.17 Mbps`**（`sps=19B pps=5B`）
+- **480p (`480×1068`, 2.5 Mbps 上限)**：`245` 帧 (`kf=3`) / `4.05s` → **`60.48 fps`**, **`0.74 Mbps`**（`sps=18B pps=5B`）
+
+iOS 端连接前按网段自动选择默认画质（局域网 `192.168.`/`10.`/`172.16-31.` → 原画，非局域网 → 720p），并支持在连接页与遥控工具栏手动切换且持久化至 `UserDefaults`（手动覆盖优先）。
+
+### 8.2 伪熄屏短测（`0x34 set-screen-off` / `0x35 screen-off-state`）
+
+通过 `python tools/test_client.py --host <phone-ip> --port 28183 --token-file .local-token --pseudo-off-seconds 3` 执行 3 秒短测并立即恢复：
+
+- 开启返回：`off=True, method=framework-brightness, ok=True, detail=prev=8.54597E-4`
+- 3s 熄屏窗口内推流：**`175` 帧**（`290,945` bytes，整段 6.01s 共 `358/358` Annex-B 帧、`59.58 fps`、avg RTT `4.61 ms`）
+- 立即恢复返回：`off=False, method=framework-brightness, ok=True, detail=restored=8.54597E-4`（未留黑屏）
+- 说明：由于 `adb shell` (`uid=2000`) 未被 KernelSU 授予 `su`，`/sys/class/backlight/panel0-backlight/` 对 `shell` 返回 `Permission denied`，守护进程自动降级至 `framework-brightness`；刷入 KernelSU 自启模块后守护进程将以 `root` (`uid=0`) 启动，届时将自动走第一优先级的 `sysfs` 真背光 0 节点并支持断线/退出自动恢复。
+
+### 8.3 KernelSU 自启模块打包与部署状态
+
+- 模块源码：`android-server/magisk-module/module.prop`、`service.sh`（纯 LF，带 3s 重启 watchdog，不改动任何防火墙规则）与 `pack_module.py`。
+- 模块包产物：`android-server/magisk-module/build/remote15-ksu-module.zip`（`22,358` bytes，内置 `module.prop`、`service.sh` `0755` 与 `remote15-daemon.jar`）。
+- 设备部署状态：因 `adb shell` 无 `/data/adb/modules` 写权限（`Permission denied`），已将模块包推送并校验至手机 **`/sdcard/Download/remote15-ksu-module.zip`**，未重启手机。在 **KernelSU 管理器 → 模块 → 从本地安装** 刷入后，将于下次自然重启时自动验证开机自启与 root `sysfs` 伪熄屏。
+
+
