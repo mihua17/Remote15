@@ -26,6 +26,8 @@ MSG_AUTH_RESULT = 0x03
 MSG_DEVICE_INFO = 0x04
 MSG_VIDEO_CONFIG = 0x10
 MSG_VIDEO_FRAME = 0x11
+MSG_AUDIO_CONFIG = 0x12
+MSG_AUDIO_FRAME = 0x13
 MSG_TOUCH = 0x20
 MSG_KEY = 0x21
 MSG_PING = 0x30
@@ -34,6 +36,8 @@ MSG_REQUEST_KEYFRAME = 0x32
 MSG_SET_QUALITY = 0x33
 MSG_SET_SCREEN_OFF = 0x34
 MSG_SCREEN_OFF_STATE = 0x35
+MSG_SET_AUDIO = 0x36
+MSG_AUDIO_STATE = 0x37
 
 TOUCH_DOWN = 0
 TOUCH_MOVE = 1
@@ -111,6 +115,10 @@ def send_screen_off(sock: socket.socket, off: bool) -> None:
     send_frame(sock, MSG_SET_SCREEN_OFF, bytes([1 if off else 0]))
 
 
+def send_audio(sock: socket.socket, enabled: bool) -> None:
+    send_frame(sock, MSG_SET_AUDIO, bytes([1 if enabled else 0]))
+
+
 def has_annexb_start_code(data: bytes) -> bool:
     return data.startswith(b"\x00\x00\x00\x01") or data.startswith(b"\x00\x00\x01")
 
@@ -143,6 +151,11 @@ def main() -> int:
         type=float,
         default=0.0,
         help="Briefly enable pseudo screen-off for N seconds (<=8s), verify frames, then restore immediately",
+    )
+    parser.add_argument(
+        "--audio",
+        action="store_true",
+        help="Enable audio stream (0x36 set-audio=1) and report AAC frame count/bitrate/sample rate/size stats",
     )
     args = parser.parse_args()
 
@@ -219,10 +232,20 @@ def main() -> int:
 
         device_info = None
         video_config = None
+        audio_config = None
+        audio_state = None
         frames = 0
         keyframes = 0
         annexb_ok = 0
         video_bytes = 0
+        audio_frames = 0
+        audio_bytes = 0
+        audio_sizes: list[int] = []
+        audio_start_t = None
+
+        if args.audio:
+            send_audio(sock, True)
+            print("[t=0.00s] Sent set-audio ON")
 
         try:
             while True:
@@ -334,6 +357,34 @@ def main() -> int:
                     if pseudo_active:
                         pseudo_off_frames += 1
                         pseudo_off_bytes += len(h264)
+                elif msg_type == MSG_AUDIO_CONFIG:
+                    audio_config = json.loads(payload.decode("utf-8"))
+                    asc_len = len(base64.b64decode(audio_config["asc"])) if audio_config.get("asc") else 0
+                    print(
+                        "audio-config: "
+                        f"codec={audio_config.get('codec')} "
+                        f"sampleRate={audio_config.get('sampleRate')} "
+                        f"channels={audio_config.get('channels')} "
+                        f"bitrateBps={audio_config.get('bitrateBps')} "
+                        f"asc={asc_len}B"
+                    )
+                elif msg_type == MSG_AUDIO_FRAME:
+                    if len(payload) < 8:
+                        continue
+                    aac = payload[8:]
+                    if audio_start_t is None:
+                        audio_start_t = time.monotonic()
+                    audio_frames += 1
+                    audio_bytes += len(aac)
+                    audio_sizes.append(len(aac))
+                elif msg_type == MSG_AUDIO_STATE:
+                    audio_state = json.loads(payload.decode("utf-8"))
+                    print(
+                        "audio-state: "
+                        f"enabled={audio_state.get('enabled')} "
+                        f"ok={audio_state.get('ok')} "
+                        f"detail={audio_state.get('detail', '')}"
+                    )
                 elif msg_type == MSG_SCREEN_OFF_STATE:
                     st = json.loads(payload.decode("utf-8"))
                     pseudo_states.append(st)
@@ -386,6 +437,20 @@ def main() -> int:
                     f"  tier#{idx} {t['size']}: {t['frames']} frames "
                     f"(kf={t['keyframes']}) in {dur:.2f}s -> {tfps:.2f} fps, {tmbps:.2f} Mbps"
                 )
+
+        if args.audio:
+            print("--- Audio Stats ---")
+            a_dur = max(0.001, time.monotonic() - (audio_start_t or start_t))
+            a_kbps = (audio_bytes * 8.0) / a_dur / 1000.0
+            a_fps = audio_frames / a_dur
+            min_sz = min(audio_sizes) if audio_sizes else 0
+            max_sz = max(audio_sizes) if audio_sizes else 0
+            avg_sz = (audio_bytes / audio_frames) if audio_frames else 0.0
+            print(f"  audio_state:  {audio_state}")
+            print(f"  audio_config: {audio_config}")
+            print(f"  audio_frames: {audio_frames} ({a_fps:.2f} pkt/s over {a_dur:.2f}s)")
+            print(f"  audio_bitrate:{a_kbps:.2f} kbps ({audio_bytes} bytes)")
+            print(f"  aac_au_bytes: min={min_sz}B avg={avg_sz:.1f}B max={max_sz}B")
 
         if args.pseudo_off_seconds > 0:
             print("--- Pseudo Screen-Off Test ---")

@@ -5,7 +5,7 @@ import CryptoKit
 
 /// Manages TCP NWConnection lifecycle, protocol v1 framing, HMAC-SHA256 handshake,
 /// 2s ping/pong heartbeat with 6s timeout, exponential backoff reconnect, live quality switching,
-/// pseudo screen-off control, and 1s client-side stream stats sampling.
+/// AAC-LC audio streaming, pseudo screen-off control, and 1s stream stats sampling.
 final class ConnectionManager: ObservableObject {
     enum ConnectionState: Equatable {
         case disconnected
@@ -15,12 +15,12 @@ final class ConnectionManager: ObservableObject {
         case reconnecting(attempt: Int, delaySeconds: Int)
         case failed(String)
 
-        var isActiveSession: Bool {
+        var isConnectingOrReconnecting: Bool {
             switch self {
-            case .disconnected:
-                return false
-            case .connecting, .authenticating, .connected, .reconnecting, .failed:
+            case .connecting, .authenticating, .reconnecting:
                 return true
+            default:
+                return false
             }
         }
 
@@ -45,7 +45,10 @@ final class ConnectionManager: ObservableObject {
     @Published private(set) var state: ConnectionState = .disconnected
     @Published private(set) var deviceInfo: RemoteProtocol.DeviceInfo?
     @Published private(set) var videoConfig: RemoteProtocol.VideoConfig?
+    @Published private(set) var audioConfig: RemoteProtocol.AudioConfig?
     @Published private(set) var activeQuality: RemoteProtocol.VideoQuality = .p720
+    @Published private(set) var audioEnabled: Bool = false
+    @Published private(set) var audioStatusNote: String?
     @Published private(set) var screenOff: Bool = false
     @Published private(set) var screenOffMethod: String?
     @Published private(set) var currentFps: Double = 0
@@ -54,6 +57,7 @@ final class ConnectionManager: ObservableObject {
     @Published private(set) var lastError: String?
 
     let videoDecoder = VideoDecoder()
+    let audioPlayer = AudioPlayer()
     var onAuthenticated: ((String, UInt16) -> Void)?
 
     private let netQueue = DispatchQueue(label: "com.dandan.remote15.network", qos: .userInteractive)
@@ -65,6 +69,7 @@ final class ConnectionManager: ObservableObject {
     private var activePort: UInt16 = RemoteProtocol.defaultPort
     private var activeToken: Data = Data()
     private var targetQuality: RemoteProtocol.VideoQuality = .p720
+    private var targetAudioEnabled: Bool = false
     private var manualDisconnect = true
     private var authenticated = false
 
@@ -76,7 +81,8 @@ final class ConnectionManager: ObservableObject {
     private var pendingPings: [UInt32: Date] = [:]
     private var lastPongDate = Date()
 
-    // 1s stats accumulators (accessed strictly on netQueue)
+    // Tracked strictly on netQueue
+    private var latestVideoPtsUs: Int64 = 0
     private var windowFrames: Int = 0
     private var windowBytes: Int = 0
     private var windowStartDate = Date()
@@ -87,7 +93,13 @@ final class ConnectionManager: ObservableObject {
         }
     }
 
-    func connect(host: String, port: UInt16, token: String, initialQuality: RemoteProtocol.VideoQuality) {
+    func connect(
+        host: String,
+        port: UInt16,
+        token: String,
+        initialQuality: RemoteProtocol.VideoQuality,
+        initialAudio: Bool
+    ) {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedHost.isEmpty else {
@@ -112,19 +124,26 @@ final class ConnectionManager: ObservableObject {
             self.activePort = port
             self.activeToken = Data(trimmedToken.utf8)
             self.targetQuality = initialQuality
+            self.targetAudioEnabled = initialAudio
             self.manualDisconnect = false
             self.reconnectAttempt = 0
+            self.latestVideoPtsUs = 0
             self.videoDecoder.reset(removeImage: true)
+            self.audioPlayer.stop()
+            self.audioPlayer.setMuted(!initialAudio)
             self.updateUI {
                 self.lastError = nil
                 self.pingRttMs = nil
                 self.currentFps = 0
                 self.currentBitrateMbps = 0
                 self.activeQuality = initialQuality
+                self.audioEnabled = initialAudio
+                self.audioStatusNote = nil
                 self.screenOff = false
                 self.screenOffMethod = nil
                 self.deviceInfo = nil
                 self.videoConfig = nil
+                self.audioConfig = nil
             }
             self.startConnectionLocked()
         }
@@ -146,6 +165,7 @@ final class ConnectionManager: ObservableObject {
             self.manualDisconnect = true
             self.cancelActiveConnectionLocked()
             self.videoDecoder.reset(removeImage: true)
+            self.audioPlayer.stop()
             self.updateUI {
                 self.state = .disconnected
                 self.pingRttMs = nil
@@ -168,6 +188,30 @@ final class ConnectionManager: ObservableObject {
             let frame = RemoteProtocol.encodeSetQuality(quality)
             conn.send(content: frame, completion: .contentProcessed { _ in })
         }
+    }
+
+    func setAudioEnabled(_ enabled: Bool) {
+        netQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.targetAudioEnabled = enabled
+            self.audioPlayer.setMuted(!enabled)
+            if !enabled {
+                self.audioPlayer.stop()
+            }
+            self.updateUI {
+                self.audioEnabled = enabled
+                if !enabled {
+                    self.audioStatusNote = nil
+                }
+            }
+            guard self.authenticated, let conn = self.connection else { return }
+            let frame = RemoteProtocol.encodeSetAudio(enabled)
+            conn.send(content: frame, completion: .contentProcessed { _ in })
+        }
+    }
+
+    func toggleAudio() {
+        setAudioEnabled(!audioEnabled)
     }
 
     func setScreenOff(_ off: Bool) {
@@ -215,6 +259,7 @@ final class ConnectionManager: ObservableObject {
         reconnectWorkItem = nil
         stopTimersLocked()
         authenticated = false
+        latestVideoPtsUs = 0
         receiveBuffer.removeAll(keepingCapacity: false)
         connection?.stateUpdateHandler = nil
         connection?.cancel()
@@ -346,7 +391,6 @@ final class ConnectionManager: ObservableObject {
 
     private func handleFrameLocked(rawType: UInt8, payload: Data, conn: NWConnection, gen: UInt64) -> Bool {
         guard let msgType = RemoteProtocol.Msg(rawValue: rawType) else {
-            // Protocol rule: ignore unknown message types for forward compatibility
             return true
         }
 
@@ -371,18 +415,25 @@ final class ConnectionManager: ObservableObject {
                 lastPongDate = Date()
                 startTimersLocked(conn: conn, gen: gen)
 
-                // Apply desired quality tier right away (triggers video-config + keyframe on daemon)
+                // Apply desired quality tier and audio preference right away
                 let qualityFrame = RemoteProtocol.encodeSetQuality(targetQuality)
                 conn.send(content: qualityFrame, completion: .contentProcessed { _ in })
+                if targetAudioEnabled {
+                    let audioFrame = RemoteProtocol.encodeSetAudio(true)
+                    conn.send(content: audioFrame, completion: .contentProcessed { _ in })
+                }
                 let reqKf = RemoteProtocol.encodeFrame(type: .requestKeyframe)
                 conn.send(content: reqKf, completion: .contentProcessed { _ in })
 
                 let connectedHost = activeHost
                 let connectedPort = activePort
                 let appliedQuality = targetQuality
+                let appliedAudio = targetAudioEnabled
                 updateUI {
                     self.lastError = nil
                     self.activeQuality = appliedQuality
+                    self.audioEnabled = appliedAudio
+                    self.audioStatusNote = nil
                     self.screenOff = false
                     self.screenOffMethod = nil
                     self.state = .connected
@@ -412,9 +463,39 @@ final class ConnectionManager: ObservableObject {
 
         case .videoFrame:
             if let vf = RemoteProtocol.parseVideoFrame(payload) {
+                latestVideoPtsUs = vf.ptsUs
                 windowFrames += 1
                 windowBytes += vf.annexB.count
                 videoDecoder.decode(annexB: vf.annexB, ptsUs: vf.ptsUs, keyFrame: vf.keyFrame)
+            }
+
+        case .audioConfig:
+            if let acfg = try? JSONDecoder().decode(RemoteProtocol.AudioConfig.self, from: payload) {
+                let asc = acfg.asc.flatMap { Data(base64Encoded: $0) }
+                audioPlayer.configure(sampleRate: acfg.sampleRate, channels: acfg.channels, asc: asc)
+                updateUI {
+                    self.audioConfig = acfg
+                }
+            }
+
+        case .audioFrame:
+            if targetAudioEnabled, let af = RemoteProtocol.parseAudioFrame(payload) {
+                audioPlayer.enqueue(aacData: af.aacData, ptsUs: af.ptsUs, latestVideoPtsUs: latestVideoPtsUs)
+            }
+
+        case .audioState:
+            if let st = try? JSONDecoder().decode(RemoteProtocol.AudioState.self, from: payload) {
+                if !st.enabled {
+                    audioPlayer.stop()
+                }
+                updateUI {
+                    self.audioEnabled = st.enabled
+                    if !st.ok {
+                        self.audioStatusNote = "音频不可用（已降级仅视频）"
+                    } else {
+                        self.audioStatusNote = nil
+                    }
+                }
             }
 
         case .screenOffState:
@@ -438,7 +519,7 @@ final class ConnectionManager: ObservableObject {
                 }
             }
 
-        case .auth, .touch, .key, .text, .clipboard, .requestKeyframe, .setQuality, .setScreenOff, .stats:
+        case .auth, .touch, .key, .text, .clipboard, .requestKeyframe, .setQuality, .setScreenOff, .setAudio, .stats:
             break
         }
 
@@ -507,6 +588,7 @@ final class ConnectionManager: ObservableObject {
 
     private func failNonRetryableLocked(_ message: String) {
         cancelActiveConnectionLocked()
+        audioPlayer.stop()
         manualDisconnect = true
         updateUI {
             self.lastError = message
@@ -521,6 +603,7 @@ final class ConnectionManager: ObservableObject {
     private func handleDisconnectLocked(reason: String, gen: UInt64) {
         guard generation == gen else { return }
         cancelActiveConnectionLocked()
+        audioPlayer.stop()
         // Keep last rendered frame visible during reconnect (avoid black screen)
         videoDecoder.reset(removeImage: false)
 

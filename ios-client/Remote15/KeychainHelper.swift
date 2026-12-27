@@ -45,6 +45,7 @@ enum ConnectionPreferences {
     private static let hostKey = "remote15.host"
     private static let portKey = "remote15.port"
     private static let qualityPrefKey = "remote15.qualityPref"
+    private static let audioPrefKey = "remote15.audioPref"
 
     static func loadHost() -> String {
         UserDefaults.standard.string(forKey: hostKey) ?? ""
@@ -73,5 +74,17 @@ enum ConnectionPreferences {
 
     static func saveQualityPreference(_ pref: RemoteProtocol.QualityPreference) {
         UserDefaults.standard.set(pref.rawValue, forKey: qualityPrefKey)
+    }
+
+    static func loadAudioPreference() -> RemoteProtocol.AudioPreference {
+        guard let raw = UserDefaults.standard.string(forKey: audioPrefKey),
+              let pref = RemoteProtocol.AudioPreference(rawValue: raw) else {
+            return .auto
+        }
+        return pref
+    }
+
+    static func saveAudioPreference(_ pref: RemoteProtocol.AudioPreference) {
+        UserDefaults.standard.set(pref.rawValue, forKey: audioPrefKey)
     }
 }

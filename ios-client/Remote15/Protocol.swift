@@ -1,8 +1,8 @@
 import Foundation
 import CryptoKit
 
-/// Remote15 (月遥) protocol v1 definitions and framing helpers.
-/// Matches protocol/PROTOCOL.md and android-server/daemon/src/.../Protocol.java exactly.
+/// 月遥 YueYao (formerly Remote15) protocol v1 definitions and framing helpers.
+/// Matches protocol/PROTOCOL.md and Android daemon Protocol.java exactly.
 enum RemoteProtocol {
     static let defaultPort: UInt16 = 28183
     static let version: UInt8 = 1
@@ -17,6 +17,8 @@ enum RemoteProtocol {
 
         case videoConfig = 0x10
         case videoFrame = 0x11
+        case audioConfig = 0x12
+        case audioFrame = 0x13
 
         case touch = 0x20
         case key = 0x21
@@ -29,6 +31,8 @@ enum RemoteProtocol {
         case setQuality = 0x33
         case setScreenOff = 0x34
         case screenOffState = 0x35
+        case setAudio = 0x36
+        case audioState = 0x37
         case stats = 0x3F
     }
 
@@ -111,12 +115,9 @@ enum RemoteProtocol {
 
         func resolved(forHost host: String) -> VideoQuality {
             switch self {
-            case .native:
-                return .native
-            case .p720:
-                return .p720
-            case .p480:
-                return .p480
+            case .native: return .native
+            case .p720: return .p720
+            case .p480: return .p480
             case .auto:
                 return ConnectionHistoryEntry.classifyTag(host: host) == .lan ? .native : .p720
             }
@@ -127,6 +128,31 @@ enum RemoteProtocol {
             case .native: return .native
             case .p720: return .p720
             case .p480: return .p480
+            }
+        }
+    }
+
+    enum AudioPreference: String, CaseIterable, Identifiable {
+        case auto = "auto"
+        case on = "on"
+        case off = "off"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .auto: return "自动"
+            case .on: return "开启"
+            case .off: return "静音"
+            }
+        }
+
+        func resolved(forHost host: String) -> Bool {
+            switch self {
+            case .on: return true
+            case .off: return false
+            case .auto:
+                return ConnectionHistoryEntry.classifyTag(host: host) == .lan
             }
         }
     }
@@ -147,10 +173,23 @@ enum RemoteProtocol {
         let pps: String
     }
 
+    struct AudioConfig: Codable, Equatable {
+        let codec: String
+        let sampleRate: Int
+        let channels: Int
+        let bitrateBps: Int?
+        let asc: String?
+    }
+
     struct VideoFrame {
         let ptsUs: Int64
         let keyFrame: Bool
         let annexB: Data
+    }
+
+    struct AudioFrame {
+        let ptsUs: Int64
+        let aacData: Data
     }
 
     struct SetQualityPayload: Codable {
@@ -163,6 +202,12 @@ enum RemoteProtocol {
     struct ScreenOffState: Codable, Equatable {
         let off: Bool
         let method: String
+        let ok: Bool
+        let detail: String?
+    }
+
+    struct AudioState: Codable, Equatable {
+        let enabled: Bool
         let ok: Bool
         let detail: String?
     }
@@ -222,6 +267,10 @@ enum RemoteProtocol {
         encodeFrame(type: .setScreenOff, payload: Data([off ? 1 : 0]))
     }
 
+    static func encodeSetAudio(_ enabled: Bool) -> Data {
+        encodeFrame(type: .setAudio, payload: Data([enabled ? 1 : 0]))
+    }
+
     static func authResponse(token: Data, challenge: Data) -> Data {
         let key = SymmetricKey(data: token)
         return Data(HMAC<SHA256>.authenticationCode(for: challenge, using: key))
@@ -239,6 +288,18 @@ enum RemoteProtocol {
         let keyFrame = (flags & 1) != 0
         let annexB = Data(payload[(base + 9)..<payload.endIndex])
         return VideoFrame(ptsUs: ptsUs, keyFrame: keyFrame, annexB: annexB)
+    }
+
+    static func parseAudioFrame(_ payload: Data) -> AudioFrame? {
+        guard payload.count > 8 else { return nil }
+        let base = payload.startIndex
+        var ptsRaw: UInt64 = 0
+        for i in 0..<8 {
+            ptsRaw = (ptsRaw << 8) | UInt64(payload[base + i])
+        }
+        let ptsUs = Int64(bitPattern: ptsRaw)
+        let aacData = Data(payload[(base + 8)..<payload.endIndex])
+        return AudioFrame(ptsUs: ptsUs, aacData: aacData)
     }
 
     static func parseUInt32BE(_ payload: Data) -> UInt32? {

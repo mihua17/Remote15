@@ -25,6 +25,8 @@ public final class Protocol {
 
     public static final byte MSG_VIDEO_CONFIG = 0x10;
     public static final byte MSG_VIDEO_FRAME = 0x11;
+    public static final byte MSG_AUDIO_CONFIG = 0x12;
+    public static final byte MSG_AUDIO_FRAME = 0x13;
 
     public static final byte MSG_TOUCH = 0x20;
     public static final byte MSG_KEY = 0x21;
@@ -37,6 +39,8 @@ public final class Protocol {
     public static final byte MSG_SET_QUALITY = 0x33;
     public static final byte MSG_SET_SCREEN_OFF = 0x34;
     public static final byte MSG_SCREEN_OFF_STATE = 0x35;
+    public static final byte MSG_SET_AUDIO = 0x36;
+    public static final byte MSG_AUDIO_STATE = 0x37;
     public static final byte MSG_STATS = 0x3F;
 
     public static final int TOUCH_DOWN = 0;
@@ -90,6 +94,22 @@ public final class Protocol {
         out.write(buf.array());
         if (annexB.length > 0) {
             out.write(annexB);
+        }
+        out.flush();
+    }
+
+    public static void writeAudioFrame(DataOutputStream out, long ptsUs, byte[] aacData) throws IOException {
+        int payloadLen = 8 + aacData.length;
+        ByteBuffer buf = ByteBuffer.allocate(8 + 8).order(ByteOrder.BIG_ENDIAN);
+        buf.put(MAGIC_0);
+        buf.put(MAGIC_1);
+        buf.put(VERSION);
+        buf.put(MSG_AUDIO_FRAME);
+        buf.putInt(payloadLen);
+        buf.putLong(ptsUs);
+        out.write(buf.array());
+        if (aacData.length > 0) {
+            out.write(aacData);
         }
         out.flush();
     }

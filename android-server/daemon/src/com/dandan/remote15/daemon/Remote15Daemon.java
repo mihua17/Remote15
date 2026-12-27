@@ -174,7 +174,9 @@ public final class Remote15Daemon {
         log("Client connected: " + peer);
         final Object writeLock = new Object();
         final Object encoderLock = new Object();
+        final Object audioLock = new Object();
         final ScreenEncoder[] encoderRef = new ScreenEncoder[1];
+        final AudioCaptureEncoder[] audioRef = new AudioCaptureEncoder[1];
         try {
             socket.setTcpNoDelay(true);
             socket.setSoTimeout(AUTH_TIMEOUT_MS);
@@ -277,6 +279,9 @@ public final class Remote15Daemon {
                     case Protocol.MSG_SET_SCREEN_OFF:
                         handleSetScreenOff(frame.payload, writeLock, out);
                         break;
+                    case Protocol.MSG_SET_AUDIO:
+                        handleSetAudio(frame.payload, audioLock, audioRef, writeLock, out);
+                        break;
                     case Protocol.MSG_TEXT:
                     case Protocol.MSG_CLIPBOARD:
                         log("Received unimplemented message type=0x"
@@ -290,6 +295,12 @@ public final class Remote15Daemon {
         } catch (Throwable t) {
             log("Session ended for " + peer + ": " + t.getClass().getSimpleName() + ": " + t.getMessage());
         } finally {
+            synchronized (audioLock) {
+                if (audioRef[0] != null) {
+                    audioRef[0].stop();
+                    audioRef[0] = null;
+                }
+            }
             synchronized (encoderLock) {
                 if (encoderRef[0] != null) {
                     encoderRef[0].stop();
@@ -360,6 +371,78 @@ public final class Remote15Daemon {
         } catch (IOException e) {
             log("WARN: failed to send screen-off-state: " + e.getMessage());
         }
+    }
+
+    private void handleSetAudio(
+            byte[] payload,
+            Object audioLock,
+            AudioCaptureEncoder[] audioRef,
+            Object writeLock,
+            DataOutputStream out
+    ) {
+        boolean wantAudio = payload != null && payload.length >= 1 && payload[0] != 0;
+        synchronized (audioLock) {
+            if (!wantAudio) {
+                if (audioRef[0] != null) {
+                    audioRef[0].stop();
+                    audioRef[0] = null;
+                }
+                sendAudioState(writeLock, out, false, true, "stopped");
+                return;
+            }
+            if (audioRef[0] != null && audioRef[0].isRunning()) {
+                sendAudioState(writeLock, out, true, true, "already-running");
+                return;
+            }
+            try {
+                AudioCaptureEncoder audio = new AudioCaptureEncoder(new AudioCaptureEncoder.Listener() {
+                    @Override
+                    public void onAudioConfig(byte[] jsonPayload) throws Exception {
+                        synchronized (writeLock) {
+                            Protocol.writeFrame(out, Protocol.MSG_AUDIO_CONFIG, jsonPayload);
+                        }
+                    }
+
+                    @Override
+                    public void onAudioFrame(long ptsUs, byte[] aacData) throws Exception {
+                        synchronized (writeLock) {
+                            Protocol.writeAudioFrame(out, ptsUs, aacData);
+                        }
+                    }
+
+                    @Override
+                    public void onAudioFailed(String reason) {
+                        synchronized (audioLock) {
+                            audioRef[0] = null;
+                        }
+                        sendAudioState(writeLock, out, false, false, reason);
+                    }
+                });
+                audio.start();
+                audioRef[0] = audio;
+                sendAudioState(writeLock, out, true, true, "streaming");
+            } catch (Throwable t) {
+                audioRef[0] = null;
+                String reason = t.getClass().getSimpleName() + ": " + t.getMessage();
+                log("WARN: Audio start failed (continuing video-only): " + reason);
+                sendAudioState(writeLock, out, false, false, reason);
+            }
+        }
+    }
+
+    private static void sendAudioState(Object writeLock, DataOutputStream out, boolean enabled, boolean ok, String detail) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("enabled", enabled);
+            obj.put("ok", ok);
+            if (detail != null && !detail.isEmpty()) {
+                obj.put("detail", detail);
+            }
+            byte[] bytes = obj.toString().getBytes(StandardCharsets.UTF_8);
+            synchronized (writeLock) {
+                Protocol.writeFrame(out, Protocol.MSG_AUDIO_STATE, bytes);
+            }
+        } catch (Throwable ignored) {}
     }
 
     private boolean verifyHmac(byte[] response, byte[] challenge) {
