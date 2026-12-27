@@ -1,6 +1,6 @@
 id=remote15
-name=月遥 Remote15 Server
-version=0.2.0
-versionCode=2
+name=月遥 YueYao Server
+version=0.3.0
+versionCode=3
 author=dandan
-description=iPhone remote control daemon for Xiaomi 15 (app_process + watchdog autostart)
+description=iPhone remote control daemon for Xiaomi 15 (120fps H.264 + AAC + multi-touch + text/clipboard + watchdog autostart)

@@ -9,3 +9,5 @@ DerivedData/
 token.txt
 .local-token
 *.keystore
+__pycache__/
+*.pyc

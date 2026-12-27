@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Packages the Remote15 (月遥) KernelSU / Magisk autostart module zip.
+"""Packages the 月遥 YueYao (Remote15) KernelSU / Magisk autostart module zip.
 
 Bundles module.prop, service.sh (with LF line endings and 0755 mode), and the
 compiled android-server/daemon/build/remote15-daemon.jar into:
-  android-server/magisk-module/build/remote15-ksu-module.zip
+  android-server/magisk-module/build/YueYao-ksu-module.zip
 """
 
 import sys
@@ -28,7 +28,7 @@ def main() -> int:
 
     out_dir = mod_dir / "build"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_zip = out_dir / "remote15-ksu-module.zip"
+    out_zip = out_dir / "YueYao-ksu-module.zip"
 
     prop_bytes = (mod_dir / "module.prop").read_bytes().replace(b"\r\n", b"\n")
     svc_bytes = (mod_dir / "service.sh").read_bytes().replace(b"\r\n", b"\n")

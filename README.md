@@ -12,24 +12,28 @@
 
 ## 简介
 
-**月遥（YueYao）** 是一套面向自用场景的轻量级远程控屏方案：在已 root 的安卓手机（首发验证机型：小米 15 / Android 17）上运行 `app_process` 守护进程完成系统级抓屏、MediaCodec H.264 硬件编码、系统音频 AAC-LC 采集编码与输入注入，在 iPhone 端通过 SwiftUI + `AVSampleBufferDisplayLayer` + `AVAudioEngine` 硬解音画同步渲染，并经由 **局域网直连** 或 **Tailscale** 私有网络单端口复用传输。
+**月遥（YueYao）** 是一套面向自用场景的轻量级远程控屏方案：在已 root 的安卓手机（首发验证机型：小米 15 / Android 17）上运行 `app_process` 守护进程完成系统级抓屏、最高 120 fps MediaCodec H.264 硬件编码、系统音频 AAC-LC 采集编码、真多点触控与文本/剪贴板同步，在 iPhone 端通过 SwiftUI + `AVSampleBufferDisplayLayer` + `AVAudioEngine` 硬解音画同步渲染，并经由 **局域网直连** 或 **Tailscale** 私有网络单端口复用传输。
 
 与依赖电脑运行 ADB 转发的传统投屏不同，月遥将服务端常驻在安卓本机，iPhone 无需实现 ADB 协议即可直接控制手机。
 
 ## 核心特性
 
-- **零依赖安卓守护端（~25 KB dex jar）**：
-  - `app_process` 调用系统虚拟显示镜像主屏，`MediaCodec` 低延迟 H.264 硬件编码，支持连接中动态切换 **原画 (`1200×2670` / 14 Mbps)**、**720p (`720×1602` / 6 Mbps)**、**480p (`480×1068` / 2.5 Mbps)** 三档画质并即时重发 `video-config` 与关键帧。
+- **零依赖安卓守护端（~33 KB dex jar）**：
+  - `app_process` 调用系统虚拟显示镜像主屏，`MediaCodec` 低延迟 H.264 硬件编码，支持连接中动态切换 **原画 (`1200×2670` / 14 Mbps)**、**720p (`720×1602` / 6 Mbps)**、**480p (`480×1068` / 2.5 Mbps)** 三档画质，以及 **30 / 60 / 90 / 120 fps** 四档帧率（`0x38 set-fps` / `0x39 fps-state`）。
+  - **首帧直达目标档位**：鉴权后短暂等待客户端首包 `set-quality`，避免无谓先起 720p 再重建。
+  - **真多点触控注入（`0x20 touch`）**：维护并发多指生命周期（`ACTION_DOWN` / `ACTION_POINTER_DOWN` / `ACTION_MOVE` / `ACTION_POINTER_UP` / `ACTION_UP` / `ACTION_CANCEL` 及精确 `pointerIndex`），支持双指捏合缩放与双指滑动。
+  - **整段中文上屏 + 双向剪贴板（`0x22` / `0x23` / `0x24` / `0x25`）**：UTF-8 整段提交（中文/Emoji 绝不逐键发送）并在粘贴后自动恢复原剪贴板；支持手动双向同步系统剪贴板。
   - **系统音频流（`0x12`/`0x13`/`0x36`/`0x37`）**：借鉴 scrcpy `REMOTE_SUBMIX` 方案，48 kHz 立体声 PCM16 → `MediaCodec` AAC-LC ~128 kbps 编码回传；任一异常自动记录并优雅降级为纯视频模式，绝不崩溃。
 - **原生 iOS 客户端「月遥」（SwiftUI, iOS 16+）**：
   - 深蓝夜色 + 暖橙光晕 + 弯月主题，支持竖屏与横屏自适应布局及触觉反馈（Haptics）。
   - `NWConnection` 低延迟 TCP（`TCP_NODELAY`）、`AVSampleBufferDisplayLayer` 硬解渲染与 `AVAudioEngine` + `AVAudioConverter` 低延迟 AAC 播放（小抖动缓冲 + 粗粒度时间戳音画同步，音量跟随系统）。
-  - **智能默认策略 + 手动偏好记忆**：局域网（`192.168.`/`10.`/`172.16-31.`）默认 **原画 + 开启音频**；非局域网（如 Tailscale `100.x`）默认 **720p + 静音**；手动切换画质或音频后自动持久化至 `UserDefaults`（手动覆盖优先）。
-  - **卡片式连接历史**：成功鉴权后自动保存主机与端口（最多 10 条，最近优先去重），自动标注 `局域网` / `Tailscale` / `主机`，支持点选回填、左滑删除与一键清空；配对 token 仅存 iOS Keychain。
-  - **磨砂玻璃悬浮工具栏 + 统一控制面板**：单手一键切换画质、系统音频、手机伪熄屏（`0x34`/`0x35`）、左上角性能统计浮层（默认开启）与刷新关键帧。
+  - **子网级同局域网检测 + 分链路偏好记忆**：通过 `getifaddrs` 读取 iPhone `en0` Wi-Fi IP 与子网掩码，仅当目标为 RFC1918 私有地址且与本机 Wi-Fi 处于同一子网时判定为 **同局域网**（默认 **原画 + 120 fps + 音频开启**）；Tailscale `100.x`、不同子网私有地址或无 Wi-Fi 均判定为 **远程**（默认 **720p + 60 fps + 音频关闭**）。连接页与控屏左上角均实时显示 `同局域网` / `远程` 标签；两类链路的手动偏好独立持久化，手动选择始终优先且绝不被自动策略覆盖。服务端 `device-info` 亦附带自身局域网 IP 辅助交叉提示。
+  - **卡片式连接历史**：成功鉴权后自动保存主机与端口（最多 10 条，最近优先去重），实时显示 `同局域网` / `远程` 标签，支持点选回填、一键直连（同样走连接时最终地址分类逻辑）、左滑删除与一键清空；配对 token 仅存 iOS Keychain。
+  - **磨砂玻璃悬浮工具栏 + 统一控制面板 + 文本/剪贴板快捷栏**：单手切换画质、30/60/90/120 帧率、系统音频、手机伪熄屏（`0x34`/`0x35`）、整段文字发送、iPhone↔安卓剪贴板手动互传、性能统计浮层与刷新关键帧。
+  - **真多点触控采集**：UIKit 多点触控层支持并发多指（含边缘容错与指针清理），支持双指缩放与双指滑动。
   - **断线保护**：每 2s 心跳 `ping/pong`（6s 超时），断线时保留最后一帧并按指数退避自动重连。
-- **KernelSU / Magisk 开机自启模块**：带 3 秒自愈 watchdog 循环的 `service.sh` 模块包，不改动任何防火墙规则。
-- **内置安全边界**：单端口 `28183` + `HMAC-SHA256` Challenge-Response 鉴权；锁屏状态（`isKeyguardLocked`）拒绝一切触摸/按键注入，绝不绕过锁屏。
+- **KernelSU / Magisk 开机自启模块**：带 3 秒自愈 watchdog 循环的 `YueYao-ksu-module.zip` 模块包，不改动任何防火墙规则。
+- **内置安全边界**：单端口 `28183` + `HMAC-SHA256` Challenge-Response 鉴权；锁屏状态（`isKeyguardLocked`）拒绝一切触摸/按键/文本注入，绝不绕过锁屏。
 
 ## 系统架构
 
@@ -37,9 +41,9 @@
 flowchart TB
     subgraph Android["安卓手机（KernelSU root / shell app_process 守护）"]
         CAP["DisplayManager.createVirtualDisplay\n系统级主屏镜像"]
-        ENC["MediaCodec H.264 硬编\n原画 1200p / 720p / 480p 动态重建"]
+        ENC["MediaCodec H.264 硬编\n原画/720p/480p · 30/60/90/120fps 动态切换"]
         AUD["AudioRecord (REMOTE_SUBMIX)\n48kHz Stereo -> AAC-LC 128kbps"]
-        INJ["InputManagerGlobal.injectInputEvent\n触摸与按键注入（锁屏拒绝）"]
+        INJ["InputManagerGlobal + IClipboard\n多点触控 / 按键 / 整段上屏 / 双向剪贴板"]
         BL["PseudoScreenOff\nsysfs 背光 0 / framework 降级 + 断线自动恢复"]
         SRV["Remote15Daemon\nTCP :28183 / HMAC-SHA256 / 协议 v1"]
         CAP --> ENC --> SRV
@@ -48,34 +52,39 @@ flowchart TB
         SRV --> BL
     end
 
-    NET["局域网 (192.168.x.x) 或 Tailscale (100.x.x.x)"]
+    NET["同局域网 (<phone-lan-ip>) 或 Tailscale (<tailscale-ip>)"]
 
     subgraph iOS["iPhone（月遥 YueYao SwiftUI App）"]
+        CLS["NetworkClassifier\ngetifaddrs en0 子网判定（同局域网 / 远程）"]
         CONN["ConnectionManager\nNWConnection / CryptoKit HMAC / 心跳重连 / 1s 统计"]
         DEC["VideoDecoder\nAnnex-B -> AVCC / AVSampleBufferDisplayLayer"]
         PLAY["AudioPlayer\nAVAudioConverter AAC -> AVAudioEngine"]
-        UI["TouchCaptureView + 磨砂胶囊工具栏 + 统一控制面板"]
-        HIST["UserDefaults（历史/画质/音频偏好）+ Keychain（Token）"]
+        UI["多点触控层 + 悬浮工具栏 + 统一控制面板 + 文本/剪贴板栏"]
+        HIST["UserDefaults（分链路独立偏好与历史）+ Keychain（Token）"]
+        CLS --> CONN
         CONN --> DEC
         CONN --> PLAY
         UI --> CONN
         HIST -.-> CONN
     end
 
-    SRV <-->|"单 TCP 连接多路复用（视频 / 音频 / 控制 / 心跳）"| NET <--> CONN
+    SRV <-->|"单 TCP 连接多路复用（视频 / 音频 / 多点触控 / 文本剪贴板 / 心跳）"| NET <--> CONN
 ```
 
 ## 实测性能
 
-以下数据均在真机 **小米 15（`24129PN74C`，Android 17，物理屏幕 `1200×2670` @ 120 Hz）** 上通过 `tools/test_client.py` 局域网实测取得（详见 [docs/PHASE0.md](docs/PHASE0.md) 与 [docs/PHASE1.md](docs/PHASE1.md)）：
+以下数据均在真机 **小米 15（`24129PN74C`，Android 17，物理屏幕 `1200×2670` @ 120 Hz）** 上通过 `tools/test_client.py` 局域网实测取得：
 
-- **原画档（`1200×2670`，14 Mbps 上限）**：`59.26 fps` / `4.66 Mbps`（`239` 帧 / `4.03s`）
-- **720p 档（`720×1602`，6 Mbps 上限）**：`58.98 – 59.44 fps` / `1.17 – 1.53 Mbps` 稳态（动态页面切换 `4.27 – 4.57 Mbps`）
-- **480p 档（`480×1068`，2.5 Mbps 上限）**：`60.48 fps` / `0.74 Mbps`（`245` 帧 / `4.05s`）
-- **系统音频流（`48 kHz` 立体声 AAC-LC）**：`277` 帧 / `5.90s`（`46.92 pkt/s`，`128.12 kbps`，`asc=2B`），与视频 `59.21 fps` 同步推送无掉帧
-- **局域网 `ping/pong` RTT**：稳态 `3.4 – 10.5 ms`
-- **伪熄屏短测（3s 并立即恢复）**：熄屏窗口内持续出帧 `175` 帧（~`58 fps`），恢复后亮度自动还原
-- **输入注入实测**：协议 `0x20 touch` 与 `0x21 key` 均通过 `dumpsys window` 焦点变化验证
+- **四档帧率实测（`1200×2670` 原画，系统设置页持续滑动动态画面）**：
+  - **30 fps 档**：`29.61 fps`（`123` 帧 / `4.15s`）
+  - **60 fps 档**：`59.48 fps`（`228` 帧 / `3.83s`）
+  - **90 fps 档**：`87.94 fps`（`353` 帧 / `4.01s`）
+  - **120 fps 档**：`118.34 fps`（`489` 帧 / `4.13s`）
+  - *注：静止画面下 SurfaceFlinger 仅在内容更新或重复帧定时器触发时送帧，实测输出帧率自然低于目标上限属于正常省电/省流量行为。*
+- **同局域网默认档直连（`原画 @120fps + AAC 音频`）**：`115.03 fps` / `5.18 Mbps`（`576` 帧 / `5.01s`，无 720p 先起重建）+ AAC-LC `227` 帧（`48.05 pkt/s`，`131.21 kbps`，`asc=2B`）
+- **文本整段上屏 + 双向剪贴板**：在系统设置搜索框一次原子提交中文+英文字符串并验证回读，iPhone↔安卓剪贴板双向读写正常
+- **真多点触控捏合缩放**：双指 `ACTION_POINTER_DOWN`/`MOVE`/`ACTION_POINTER_UP` 实测触发 WebView 放大与缩小（元素宽度 `697px → 1200px → 527px`）
+- **伪熄屏短测**：熄屏窗口内持续出帧，恢复或断线自动还原亮度
 
 ## 快速开始
 
@@ -87,38 +96,41 @@ flowchart TB
 # 1) 编译并打包 dex jar（产物位于 android-server/daemon/build/remote15-daemon.jar，已 gitignore）
 python android-server\daemon\build.py
 
-# 2) （可选）打包 KernelSU / Magisk 开机自启模块 zip
+# 2) （可选）打包 KernelSU / Magisk 开机自启模块 zip（产物位于 android-server/magisk-module/build/YueYao-ksu-module.zip）
 python android-server\magisk-module\pack_module.py
 
 # 3) 生成本地随机配对 token（.local-token 已加入 .gitignore，绝不提交）
 python -c "import secrets; open('.local-token', 'w', encoding='utf-8', newline='\n').write(secrets.token_hex(8))"
 
-# 4) 推送 jar 与 token 到手机（替换 <phone-ip> 为手机局域网 IP，如 192.168.x.x）
-adb connect <phone-ip>:5555
-adb -s <phone-ip>:5555 push android-server\daemon\build\remote15-daemon.jar /data/local/tmp/remote15-daemon.jar
-adb -s <phone-ip>:5555 push .local-token /data/local/tmp/remote15-token
-adb -s <phone-ip>:5555 shell "chmod 600 /data/local/tmp/remote15-token"
+# 4) 推送 jar 与 token 到手机（替换 <phone-lan-ip> 为手机局域网 IP）
+adb connect <phone-lan-ip>:5555
+adb -s <phone-lan-ip>:5555 push android-server\daemon\build\remote15-daemon.jar /data/local/tmp/remote15-daemon.jar
+adb -s <phone-lan-ip>:5555 push .local-token /data/local/tmp/remote15-token
+adb -s <phone-lan-ip>:5555 shell "chmod 600 /data/local/tmp/remote15-token"
 
 # 5) 手动后台启动守护进程（监听 TCP 28183）
-adb -s <phone-ip>:5555 shell 'nohup app_process -Djava.class.path=/data/local/tmp/remote15-daemon.jar / com.dandan.remote15.daemon.Remote15Daemon /data/local/tmp/remote15-token 28183 >/data/local/tmp/remote15.log 2>&1 </dev/null & echo $! > /data/local/tmp/remote15.pid'
+adb -s <phone-lan-ip>:5555 shell 'nohup app_process -Djava.class.path=/data/local/tmp/remote15-daemon.jar / com.dandan.remote15.daemon.Remote15Daemon /data/local/tmp/remote15-token 28183 >/data/local/tmp/remote15.log 2>&1 </dev/null & echo $! > /data/local/tmp/remote15.pid'
 ```
 
-**KernelSU 开机自启安装（可选，推荐）**：将 `android-server\magisk-module\build\remote15-ksu-module.zip` 推送至手机 `/sdcard/Download/`，在 **KernelSU 管理器 → 模块 → 从本地安装** 刷入，下次自然重启后 `service.sh` 将以 `root` 身份自动拉起守护进程（同时启用真 `sysfs` 背光 0 伪熄屏与 watchdog 自愈）。
+**KernelSU 开机自启安装（推荐）**：将 `android-server\magisk-module\build\YueYao-ksu-module.zip` 推送至手机 `/sdcard/Download/YueYao-ksu-module.zip`，在 **KernelSU 管理器 → 模块 → 从本地安装** 刷入，下次自然重启后 `service.sh` 将以 `root` 身份自动拉起守护进程（同时启用真 `sysfs` 背光 0 伪熄屏与 watchdog 自愈）。
 
 **联调验证（Python 标准库）**：
 
 ```powershell
-# 6s 音视频联调 + 心跳
-python tools\test_client.py --host 192.168.x.x --port 28183 --token-file .local-token --seconds 6 --audio --request-keyframe
+# 同局域网原画 120fps + 音频联调
+python tools\test_client.py --host <phone-lan-ip> --port 28183 --token-file .local-token --initial-quality native --initial-fps 120 --audio --seconds 5
 
-# 三档画质动态切换实测
-python tools\test_client.py --host 192.168.x.x --port 28183 --token-file .local-token --quality-sequence native,720p,480p --tier-seconds 4
+# 四档帧率切换（30/60/90/120）
+python tools\test_client.py --host <phone-lan-ip> --port 28183 --token-file .local-token --initial-quality native --fps-sequence 30,60,90,120 --tier-seconds 4
+
+# 子网分类器单元测试（Swift）
+swiftc ios-client\Remote15\NetworkClassifier.swift tools\test_network_classifier.swift -o build\test_network_classifier && .\build\test_network_classifier
 ```
 
 停止手动守护进程：
 
 ```powershell
-adb -s <phone-ip>:5555 shell 'kill $(cat /data/local/tmp/remote15.pid) 2>/dev/null; rm -f /data/local/tmp/remote15.pid'
+adb -s <phone-lan-ip>:5555 shell 'kill $(cat /data/local/tmp/remote15.pid) 2>/dev/null; rm -f /data/local/tmp/remote15.pid'
 ```
 
 ### 2. 获取并自签安装 iOS 客户端「月遥」（未签名 IPA）
@@ -127,12 +139,12 @@ adb -s <phone-ip>:5555 shell 'kill $(cat /data/local/tmp/remote15.pid) 2>/dev/nu
 2. 构建完成后下载 artifact **`YueYao-unsigned-ipa`** 并解压得到 **`YueYao.ipa`**。
 3. 使用 **AltStore** / **SideStore** / **Sideloadly** 自签安装到 iPhone，并在 **设置 → 通用 → VPN 与设备管理** 中信任开发者证书。
 
-### 3. 连接手机（局域网 vs Tailscale）
+### 3. 连接手机（同局域网 vs 远程）
 
 打开 iPhone 上的 **月遥**：
-- **局域网直连**：主机 IP 填入安卓手机的局域网地址（如 `192.168.x.x`，自动标记为 `局域网`，默认 **原画 + 开启音频**），端口保持 `28183`。
-- **Tailscale 远程**：确认双方均在线后，主机 IP 填入安卓手机的 Tailscale 地址（如 `100.x.x.x`，自动标记为 `Tailscale`，默认 **720p + 静音**），端口保持 `28183`。
-- **配对 token**：粘贴 `.local-token`（与手机 `/data/local/tmp/remote15-token` 一致）中的字符串，点击 **连接并开始遥控**，并在首次弹出时允许 iOS **本地网络** 权限。
+- **同局域网直连**：主机 IP 填入安卓手机局域网地址 `<phone-lan-ip>`（且 iPhone 与安卓连入同一 Wi-Fi 子网，自动判定为 **`同局域网`**，默认 **原画 + 120 fps + 开启音频**），端口保持 `28183`。
+- **Tailscale / 远程**：主机 IP 填入安卓手机 Tailscale 地址 `<tailscale-ip>`（或跨子网/蜂窝网络，自动判定为 **`远程`**，默认 **720p + 60 fps + 静音**），端口保持 `28183`。
+- **配对 token**：粘贴 `<your-token>`（与手机 `/data/local/tmp/remote15-token` 一致），点击 **连接并开始遥控**，并在首次弹出时允许 iOS **本地网络** 权限。
 
 ## 协议与安全
 
@@ -149,16 +161,17 @@ adb -s <phone-ip>:5555 shell 'kill $(cat /data/local/tmp/remote15.pid) 2>/dev/nu
 ```text
 YueYao/
 ├── android-server/
-│   ├── daemon/                 # app_process 守护端（H.264 + AAC-LC + 画质切换 + 伪熄屏）
+│   ├── daemon/                 # app_process 守护端（120fps H.264 + AAC-LC + 多点触控 + 文本剪贴板 + 伪熄屏）
 │   ├── magisk-module/          # KernelSU/Magisk 开机自启 + watchdog 模块与打包脚本
 │   └── app/                    # Android 配置 App 骨架
 ├── ios-client/
 │   ├── project.yml             # XcodeGen 工程配置（iOS 16+，应用名「月遥」）
-│   └── Remote15/               # SwiftUI 客户端源码、音视频管线、主题与 AppIcon
+│   └── Remote15/               # SwiftUI 客户端、子网分类器、音视频管线、多点触控与主题
 ├── protocol/
-│   └── PROTOCOL.md             # 协议 v1 规范（视频/音频/触摸/按键/画质/伪熄屏）
+│   └── PROTOCOL.md             # 协议 v1 规范（视频/音频/帧率/多点触控/文本剪贴板/伪熄屏）
 ├── tools/
 │   ├── test_client.py          # Python 标准库联调测试客户端
+│   ├── test_network_classifier.swift # 同局域网子网分类器与分链路偏好单测
 │   └── mock_server.py          # 无手机握手联调 mock
 ├── docs/
 │   ├── icon.png                # 应用图标（1024x1024）
@@ -170,19 +183,13 @@ YueYao/
     └── build-ios.yml           # 手动触发（workflow_dispatch）构建未签名 YueYao.ipa
 ```
 
-## 路线图
-
-- **Phase 2（体验与安全完善）**
-  - 真多点触控手势调优（缩放/双指操作）
-  - iOS 键盘文本整段上屏（`0x22 text`）与双向剪贴板同步（`0x23 clipboard`）
-  - 会话中横竖屏旋转自动重发 `device-info` / `video-config` 并重建编码器
-  - 局域网链路自签 TLS + 证书指纹固定
-- **Phase 3（可选增强）**
-  - H.265 编码支持、Metal 渲染后端
-
 ## 已知限制
 
-- **不绕过锁屏**：当安卓设备处于锁屏状态时，守护进程拒绝一切触摸和按键注入，需人工解锁后恢复控制。
+- **不绕过锁屏**：当安卓设备处于锁屏状态时，守护进程拒绝一切触摸、按键与文本注入，需人工解锁后恢复控制。
+- **静止画面帧率自然下降**：30/60/90/120 fps 为编码器上限；画面静止时系统不产生新帧，输出帧率会自然低于目标上限以节省电量与带宽。
+- **文本提交方式**：整段文本通过系统剪贴板 + `KEYCODE_PASTE` 原子上屏并在约 450ms 后尝试恢复原剪贴板；少数禁用粘贴的密码/特殊输入框可能不接受粘贴事件。
+- **Android 后台剪贴板权限**：在 `adb shell (uid=2000)` 下 `IClipboard` 读写均实测可用；在部分 ROM/高权限策略变动下若读取被系统限制，客户端会明确提示而不崩溃。
+- **多点触控限制**：跨 TCP 传输每指独立事件包，极端网络抖动下可能出现微毫秒级双指不同步；部分应用自身若禁用缩放（如 MIUI 开放源代码许可页）不会响应捏合。
 - **系统音频不采集通话语音**：`REMOTE_SUBMIX` 捕获媒体播放音频，不介入 `USAGE_VOICE_COMMUNICATION` 通话通道。
 - **真 `sysfs` 背光 0 需 root 守护**：在 `adb shell` (`uid=2000`) 下伪熄屏走 `cmd display set-brightness 0` 降级路径；刷入 KernelSU 自启模块后守护以 `root` 运行，自动启用 `/sys/class/backlight/panel0-backlight/brightness` 写 0。
 - **未签名 IPA 自签续签**：未上架 App Store，免费个人 Apple ID 自签证书需按 Apple 规则每 7 天续签（SideStore/AltStore 可自动刷新）。
@@ -190,4 +197,4 @@ YueYao/
 
 ## 致谢与灵感
 
-本项目安卓端系统级抓屏、MediaCodec 零拷贝硬编、`REMOTE_SUBMIX` 音频采集与 `InputManager` 注入架构深受 [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy) 启发。
+本项目安卓端系统级抓屏、MediaCodec 零拷贝硬编、`REMOTE_SUBMIX` 音频采集、`IClipboard` 文本剪贴板与 `InputManager` 多点触控注入架构深受 [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy) 启发。

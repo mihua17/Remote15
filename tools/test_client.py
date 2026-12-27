@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Remote15 protocol v1 test client (Python stdlib only).
+"""Remote15 (月遥 YueYao) protocol v1 test client (Python stdlib only).
 
-Supports HMAC-SHA256 handshake, device-info, video-config, H.264 Annex-B streaming
-stats, ping/pong RTT, tap/swipe/key injection, live quality switching (0x33),
-and brief pseudo screen-off verification with guaranteed restore (0x34/0x35).
+Supports:
+- HMAC-SHA256 handshake, device-info (with lanIp presence check), video-config, H.264 Annex-B stats
+- Ping/pong RTT, request-keyframe, audio stream (0x12/0x13/0x36/0x37)
+- Immediate post-auth set-quality/set-fps (--initial-quality, --initial-fps)
+- Live quality tier switching (--quality-sequence native,720p,480p)
+- Live fps tier switching (--fps-sequence 30,60,90,120) via 0x38 set-fps / 0x39 fps-state
+- Single-touch tap/swipe, key injection, and real multi-touch 2-finger pinch / 2-finger swipe
+- Whole-string UTF-8 text commit (0x22) and bidirectional clipboard (0x23/0x24/0x25)
+- Brief pseudo screen-off verification with guaranteed restore (0x34/0x35)
 """
 
 import argparse
@@ -30,6 +36,10 @@ MSG_AUDIO_CONFIG = 0x12
 MSG_AUDIO_FRAME = 0x13
 MSG_TOUCH = 0x20
 MSG_KEY = 0x21
+MSG_TEXT = 0x22
+MSG_CLIPBOARD = 0x23
+MSG_GET_CLIPBOARD = 0x24
+MSG_CLIPBOARD_STATE = 0x25
 MSG_PING = 0x30
 MSG_PONG = 0x31
 MSG_REQUEST_KEYFRAME = 0x32
@@ -38,10 +48,13 @@ MSG_SET_SCREEN_OFF = 0x34
 MSG_SCREEN_OFF_STATE = 0x35
 MSG_SET_AUDIO = 0x36
 MSG_AUDIO_STATE = 0x37
+MSG_SET_FPS = 0x38
+MSG_FPS_STATE = 0x39
 
 TOUCH_DOWN = 0
 TOUCH_MOVE = 1
 TOUCH_UP = 2
+TOUCH_CANCEL = 3
 KEY_DOWN = 0
 KEY_UP = 1
 
@@ -100,15 +113,96 @@ def send_swipe(sock: socket.socket, x1: float, y1: float, x2: float, y2: float, 
     send_touch(sock, TOUCH_UP, 0, x2, y2)
 
 
+def send_pinch(
+    sock: socket.socket,
+    cx: float,
+    cy: float,
+    start_half: float,
+    end_half: float,
+    steps: int = 18,
+    duration: float = 0.45,
+) -> None:
+    """Sends a real 2-finger pinch (pointerId 0 and 1 moving symmetrically along diagonal)."""
+    dx0 = start_half * 0.7071
+    dy0 = start_half * 0.7071
+    send_touch(sock, TOUCH_DOWN, 0, cx - dx0, cy - dy0)
+    time.sleep(0.025)
+    send_touch(sock, TOUCH_DOWN, 1, cx + dx0, cy + dy0)
+    dt = duration / max(1, steps)
+    for i in range(1, steps + 1):
+        time.sleep(dt)
+        t = i / steps
+        half = start_half + (end_half - start_half) * t
+        dx = half * 0.7071
+        dy = half * 0.7071
+        send_touch(sock, TOUCH_MOVE, 0, cx - dx, cy - dy)
+        send_touch(sock, TOUCH_MOVE, 1, cx + dx, cy + dy)
+    time.sleep(0.03)
+    dx1 = end_half * 0.7071
+    dy1 = end_half * 0.7071
+    send_touch(sock, TOUCH_UP, 1, cx + dx1, cy + dy1)
+    time.sleep(0.025)
+    send_touch(sock, TOUCH_UP, 0, cx - dx1, cy - dy1)
+
+
+def send_two_finger_swipe(
+    sock: socket.socket,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    spread: float = 160.0,
+    steps: int = 14,
+    duration: float = 0.35,
+) -> None:
+    """Sends a real 2-finger parallel swipe (pointerId 0 & 1 separated horizontally by spread)."""
+    half = spread * 0.5
+    send_touch(sock, TOUCH_DOWN, 0, x1 - half, y1)
+    time.sleep(0.02)
+    send_touch(sock, TOUCH_DOWN, 1, x1 + half, y1)
+    dt = duration / max(1, steps)
+    for i in range(1, steps + 1):
+        time.sleep(dt)
+        t = i / steps
+        cx = x1 + (x2 - x1) * t
+        cy = y1 + (y2 - y1) * t
+        send_touch(sock, TOUCH_MOVE, 0, cx - half, cy)
+        send_touch(sock, TOUCH_MOVE, 1, cx + half, cy)
+    time.sleep(0.02)
+    send_touch(sock, TOUCH_UP, 1, x2 + half, y2)
+    time.sleep(0.02)
+    send_touch(sock, TOUCH_UP, 0, x2 - half, y2)
+
+
 def send_key(sock: socket.socket, keycode: int) -> None:
     send_frame(sock, MSG_KEY, struct.pack(">IB", int(keycode), KEY_DOWN))
     time.sleep(0.05)
     send_frame(sock, MSG_KEY, struct.pack(">IB", int(keycode), KEY_UP))
 
 
-def send_quality(sock: socket.socket, preset_name: str) -> None:
-    payload = json.dumps(QUALITY_PRESETS[preset_name]).encode("utf-8")
+def send_text(sock: socket.socket, text: str) -> None:
+    send_frame(sock, MSG_TEXT, text.encode("utf-8"))
+
+
+def send_clipboard(sock: socket.socket, text: str) -> None:
+    send_frame(sock, MSG_CLIPBOARD, text.encode("utf-8"))
+
+
+def send_get_clipboard(sock: socket.socket) -> None:
+    send_frame(sock, MSG_GET_CLIPBOARD, b"")
+
+
+def send_quality(sock: socket.socket, preset_name: str, fps_override: int | None = None) -> None:
+    cfg = dict(QUALITY_PRESETS[preset_name])
+    if fps_override is not None:
+        cfg["fps"] = int(fps_override)
+    payload = json.dumps(cfg).encode("utf-8")
     send_frame(sock, MSG_SET_QUALITY, payload)
+
+
+def send_fps(sock: socket.socket, fps: int) -> None:
+    payload = json.dumps({"fps": int(fps)}).encode("utf-8")
+    send_frame(sock, MSG_SET_FPS, payload)
 
 
 def send_screen_off(sock: socket.socket, off: bool) -> None:
@@ -132,20 +226,43 @@ def load_token(path: str) -> bytes:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Remote15 protocol v1 test client")
+    parser = argparse.ArgumentParser(description="Remote15 (月遥) protocol v1 test client")
     parser.add_argument("--host", required=True, help="Daemon host/IP")
     parser.add_argument("--port", type=int, default=28183, help="Daemon TCP port (default: 28183)")
     parser.add_argument("--token-file", required=True, help="Path to pairing token file")
     parser.add_argument("--seconds", type=float, default=5.0, help="Streaming test duration in seconds")
-    parser.add_argument("--tap", nargs=2, type=float, metavar=("X", "Y"), help="Inject tap at (X, Y) after 1s")
-    parser.add_argument("--swipe", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"), help="Inject swipe after 1s")
-    parser.add_argument("--key", type=int, metavar="CODE", help="Inject Android KeyEvent code after 1s")
+    parser.add_argument("--initial-quality", choices=list(QUALITY_PRESETS.keys()), help="Send set-quality immediately after auth-result")
+    parser.add_argument("--initial-fps", type=int, choices=[30, 60, 90, 120], help="Initial fps sent with --initial-quality (or via set-fps)")
+    parser.add_argument("--tap", nargs=2, type=float, metavar=("X", "Y"), help="Inject tap at (X, Y) after 0.8s")
+    parser.add_argument("--swipe", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"), help="Inject swipe after 0.8s")
+    parser.add_argument(
+        "--pinch",
+        nargs=4,
+        type=float,
+        metavar=("CX", "CY", "START_HALF", "END_HALF"),
+        help="Inject real 2-finger pinch centered at (CX, CY) from START_HALF to END_HALF radius",
+    )
+    parser.add_argument(
+        "--two-finger-swipe",
+        nargs=4,
+        type=float,
+        metavar=("X1", "Y1", "X2", "Y2"),
+        help="Inject real 2-finger parallel swipe",
+    )
+    parser.add_argument("--key", type=int, metavar="CODE", help="Inject Android KeyEvent code after 0.8s")
+    parser.add_argument("--send-text", help="Send whole UTF-8 string via 0x22 text after 0.8s")
+    parser.add_argument("--set-clipboard", help="Push UTF-8 string to Android clipboard via 0x23 after 0.8s")
+    parser.add_argument("--get-clipboard", action="store_true", help="Pull Android clipboard via 0x24 after 1.3s")
     parser.add_argument("--request-keyframe", action="store_true", help="Send request-keyframe midway")
     parser.add_argument(
         "--quality-sequence",
         help="Comma-separated quality presets to switch live (e.g. native,720p,480p); holds each tier for --tier-seconds",
     )
-    parser.add_argument("--tier-seconds", type=float, default=4.0, help="Seconds per tier in --quality-sequence")
+    parser.add_argument(
+        "--fps-sequence",
+        help="Comma-separated fps tiers to switch live via 0x38 set-fps (e.g. 30,60,90,120)",
+    )
+    parser.add_argument("--tier-seconds", type=float, default=4.0, help="Seconds per tier in --quality-sequence / --fps-sequence")
     parser.add_argument(
         "--pseudo-off-seconds",
         type=float,
@@ -172,9 +289,18 @@ def main() -> int:
                 return 2
             quality_list.append(name)
 
+    fps_list: list[int] = []
+    if args.fps_sequence:
+        for item in args.fps_sequence.split(","):
+            val = int(item.strip())
+            if val not in (30, 60, 90, 120):
+                print(f"ERROR: unsupported fps tier {val} (valid: 30,60,90,120)", file=sys.stderr)
+                return 2
+            fps_list.append(val)
+
     token = load_token(args.token_file)
 
-    print(f"Connecting to {args.host}:{args.port} ...")
+    print(f"Connecting to target port {args.port} ...")
     with socket.create_connection((args.host, args.port), timeout=10.0) as sock:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
@@ -198,9 +324,19 @@ def main() -> int:
             return 2
         print("Auth OK (HMAC-SHA256 verified)")
 
+        # Send immediate post-auth initial quality/fps if requested (mirrors iOS client connect sequence)
+        if args.initial_quality:
+            send_quality(sock, args.initial_quality, fps_override=args.initial_fps)
+            print(f"[t=0.00s] Sent initial set-quality preset={args.initial_quality} fps={args.initial_fps or 60}")
+        elif args.initial_fps:
+            send_fps(sock, args.initial_fps)
+            print(f"[t=0.00s] Sent initial set-fps fps={args.initial_fps}")
+
         total_duration = args.seconds
         if quality_list:
             total_duration = max(total_duration, len(quality_list) * args.tier_seconds + 0.5)
+        if fps_list:
+            total_duration = max(total_duration, len(fps_list) * args.tier_seconds + 0.5)
         if args.pseudo_off_seconds > 0:
             total_duration = max(total_duration, args.pseudo_off_seconds + 3.0)
 
@@ -212,11 +348,14 @@ def main() -> int:
         pong_rtts_ms: list[float] = []
 
         action_done = False
+        get_clip_done = False
         kf_req_done = False
 
-        # Quality schedule
+        # Quality / FPS schedule
         next_q_idx = 0
-        next_q_t = start_t + 0.3
+        next_q_t = start_t + 0.25
+        next_fps_idx = 0
+        next_fps_t = start_t + 0.25
         tier_stats: list[dict] = []
         current_tier: dict | None = None
 
@@ -234,6 +373,10 @@ def main() -> int:
         video_config = None
         audio_config = None
         audio_state = None
+        fps_states: list[dict] = []
+        clipboard_states: list[dict] = []
+        received_clipboard: list[str] = []
+
         frames = 0
         keyframes = 0
         annexb_ok = 0
@@ -266,10 +409,17 @@ def main() -> int:
 
                 if quality_list and next_q_idx < len(quality_list) and now >= next_q_t:
                     preset_name = quality_list[next_q_idx]
-                    send_quality(sock, preset_name)
+                    send_quality(sock, preset_name, fps_override=args.initial_fps)
                     print(f"[t={now - start_t:.2f}s] Sent set-quality preset={preset_name}")
                     next_q_idx += 1
                     next_q_t = now + args.tier_seconds
+
+                if fps_list and next_fps_idx < len(fps_list) and now >= next_fps_t:
+                    fps_val = fps_list[next_fps_idx]
+                    send_fps(sock, fps_val)
+                    print(f"[t={now - start_t:.2f}s] Sent set-fps fps={fps_val}")
+                    next_fps_idx += 1
+                    next_fps_t = now + args.tier_seconds
 
                 if args.pseudo_off_seconds > 0:
                     if not pseudo_on_sent and now >= pseudo_on_time:
@@ -281,7 +431,7 @@ def main() -> int:
                         print(f"[t={now - start_t:.2f}s] Sent set-screen-off OFF (restore)")
                         pseudo_off_sent = True
 
-                if not action_done and (now - start_t) >= 1.0:
+                if not action_done and (now - start_t) >= 0.8:
                     if args.tap:
                         x, y = args.tap
                         print(f"[t={now - start_t:.2f}s] Sending tap ({x:.1f}, {y:.1f})")
@@ -290,10 +440,29 @@ def main() -> int:
                         x1, y1, x2, y2 = args.swipe
                         print(f"[t={now - start_t:.2f}s] Sending swipe ({x1:.1f}, {y1:.1f}) -> ({x2:.1f}, {y2:.1f})")
                         send_swipe(sock, x1, y1, x2, y2)
+                    if args.pinch:
+                        cx, cy, sh, eh = args.pinch
+                        print(f"[t={now - start_t:.2f}s] Sending 2-finger pinch center=({cx:.1f},{cy:.1f}) half={sh:.1f}->{eh:.1f}")
+                        send_pinch(sock, cx, cy, sh, eh)
+                    if args.two_finger_swipe:
+                        x1, y1, x2, y2 = args.two_finger_swipe
+                        print(f"[t={now - start_t:.2f}s] Sending 2-finger swipe ({x1:.1f},{y1:.1f})->({x2:.1f},{y2:.1f})")
+                        send_two_finger_swipe(sock, x1, y1, x2, y2)
                     if args.key is not None:
                         print(f"[t={now - start_t:.2f}s] Sending key code={args.key}")
                         send_key(sock, args.key)
+                    if args.set_clipboard is not None:
+                        print(f"[t={now - start_t:.2f}s] Sending clipboard ({len(args.set_clipboard)} chars)")
+                        send_clipboard(sock, args.set_clipboard)
+                    if args.send_text is not None:
+                        print(f"[t={now - start_t:.2f}s] Sending commit-text ({len(args.send_text)} chars)")
+                        send_text(sock, args.send_text)
                     action_done = True
+
+                if args.get_clipboard and not get_clip_done and (now - start_t) >= 1.4:
+                    print(f"[t={now - start_t:.2f}s] Sending get-clipboard")
+                    send_get_clipboard(sock)
+                    get_clip_done = True
 
                 wait_s = min(0.05, max(0.005, end_t - time.monotonic()))
                 readable, _, _ = select.select([sock], [], [], wait_s)
@@ -305,12 +474,17 @@ def main() -> int:
 
                 if msg_type == MSG_DEVICE_INFO:
                     device_info = json.loads(payload.decode("utf-8"))
+                    has_lan = bool(device_info.get("lanIp"))
                     print(
                         "device-info: "
                         f"model={device_info.get('model')} "
                         f"size={device_info.get('width')}x{device_info.get('height')} "
                         f"rotation={device_info.get('rotation')} "
-                        f"locked={device_info.get('locked')}"
+                        f"hz={device_info.get('displayRefreshRate')} "
+                        f"targetFps={device_info.get('targetFps')} "
+                        f"supportedFps={device_info.get('supportedFps')} "
+                        f"locked={device_info.get('locked')} "
+                        f"lanIp={'<present>/' + str(device_info.get('lanPrefixLen', '')) if has_lan else 'none'}"
                     )
                 elif msg_type == MSG_VIDEO_CONFIG:
                     if current_tier is not None:
@@ -322,15 +496,18 @@ def main() -> int:
                     sps_nal = (sps_raw[0] & 0x1F) if sps_raw else -1
                     pps_nal = (pps_raw[0] & 0x1F) if pps_raw else -1
                     size_str = f"{video_config.get('width')}x{video_config.get('height')}"
+                    fps_cfg = video_config.get("fps")
                     print(
                         "video-config: "
                         f"codec={video_config.get('codec')} "
                         f"size={size_str} "
+                        f"fps={fps_cfg} "
                         f"sps={len(sps_raw)}B(nal={sps_nal}) "
                         f"pps={len(pps_raw)}B(nal={pps_nal})"
                     )
                     current_tier = {
                         "size": size_str,
+                        "target_fps": fps_cfg,
                         "start_t": time.monotonic(),
                         "end_t": None,
                         "frames": 0,
@@ -357,6 +534,27 @@ def main() -> int:
                     if pseudo_active:
                         pseudo_off_frames += 1
                         pseudo_off_bytes += len(h264)
+                elif msg_type == MSG_FPS_STATE:
+                    fst = json.loads(payload.decode("utf-8"))
+                    fps_states.append(fst)
+                    print(
+                        "fps-state: "
+                        f"targetFps={fst.get('targetFps')} "
+                        f"size={fst.get('width')}x{fst.get('height')} "
+                        f"ok={fst.get('ok')} detail={fst.get('detail', '')}"
+                    )
+                elif msg_type == MSG_CLIPBOARD:
+                    txt = payload.decode("utf-8", errors="replace")
+                    received_clipboard.append(txt)
+                    print(f"clipboard(S->C): len={len(txt)} text={txt!r}")
+                elif msg_type == MSG_CLIPBOARD_STATE:
+                    cst = json.loads(payload.decode("utf-8"))
+                    clipboard_states.append(cst)
+                    print(
+                        "clipboard-state: "
+                        f"direction={cst.get('direction')} ok={cst.get('ok')} "
+                        f"length={cst.get('length')} detail={cst.get('detail', '')}"
+                    )
                 elif msg_type == MSG_AUDIO_CONFIG:
                     audio_config = json.loads(payload.decode("utf-8"))
                     asc_len = len(base64.b64decode(audio_config["asc"])) if audio_config.get("asc") else 0
@@ -427,14 +625,14 @@ def main() -> int:
         else:
             print(f"ping/pong: 0/{ping_seq} FAILED")
 
-        if len(tier_stats) > 1 or quality_list:
+        if len(tier_stats) > 1 or quality_list or fps_list:
             print("--- Per-Config Tier Stats ---")
             for idx, t in enumerate(tier_stats, 1):
                 dur = max(0.001, (t["end_t"] or time.monotonic()) - t["start_t"])
                 tfps = t["frames"] / dur
                 tmbps = (t["bytes"] * 8.0) / dur / 1_000_000.0
                 print(
-                    f"  tier#{idx} {t['size']}: {t['frames']} frames "
+                    f"  tier#{idx} {t['size']} @{t['target_fps']}fps: {t['frames']} frames "
                     f"(kf={t['keyframes']}) in {dur:.2f}s -> {tfps:.2f} fps, {tmbps:.2f} Mbps"
                 )
 
