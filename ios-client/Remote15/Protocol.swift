@@ -24,6 +24,8 @@ enum RemoteProtocol {
         case key = 0x21
         case text = 0x22
         case clipboard = 0x23
+        case getClipboard = 0x24
+        case clipboardState = 0x25
 
         case ping = 0x30
         case pong = 0x31
@@ -33,6 +35,8 @@ enum RemoteProtocol {
         case screenOffState = 0x35
         case setAudio = 0x36
         case audioState = 0x37
+        case setFps = 0x38
+        case fpsState = 0x39
         case stats = 0x3F
     }
 
@@ -85,14 +89,36 @@ enum RemoteProtocol {
             }
         }
 
-        var fps: Int { 60 }
-
         var bitrateBps: Int {
             switch self {
             case .native: return 14_000_000
             case .p720: return 6_000_000
             case .p480: return 2_500_000
             }
+        }
+    }
+
+    enum TargetFps: Int, CaseIterable, Identifiable, Codable {
+        case fps30 = 30
+        case fps60 = 60
+        case fps90 = 90
+        case fps120 = 120
+
+        var id: Int { rawValue }
+
+        var title: String {
+            "\(rawValue) fps"
+        }
+
+        var shortTitle: String {
+            "\(rawValue)"
+        }
+
+        static func nearest(to value: Int) -> TargetFps {
+            if value >= 105 { return .fps120 }
+            if value >= 75 { return .fps90 }
+            if value >= 45 { return .fps60 }
+            return .fps30
         }
     }
 
@@ -113,13 +139,13 @@ enum RemoteProtocol {
             }
         }
 
-        func resolved(forHost host: String) -> VideoQuality {
+        func resolved(for route: NetworkRoute) -> VideoQuality {
             switch self {
             case .native: return .native
             case .p720: return .p720
             case .p480: return .p480
             case .auto:
-                return ConnectionHistoryEntry.classifyTag(host: host) == .lan ? .native : .p720
+                return route == .sameLan ? .native : .p720
             }
         }
 
@@ -128,6 +154,46 @@ enum RemoteProtocol {
             case .native: return .native
             case .p720: return .p720
             case .p480: return .p480
+            }
+        }
+    }
+
+    enum FpsPreference: String, CaseIterable, Identifiable {
+        case auto = "auto"
+        case fps30 = "30"
+        case fps60 = "60"
+        case fps90 = "90"
+        case fps120 = "120"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .auto: return "自动"
+            case .fps30: return "30"
+            case .fps60: return "60"
+            case .fps90: return "90"
+            case .fps120: return "120"
+            }
+        }
+
+        func resolved(for route: NetworkRoute) -> TargetFps {
+            switch self {
+            case .fps30: return .fps30
+            case .fps60: return .fps60
+            case .fps90: return .fps90
+            case .fps120: return .fps120
+            case .auto:
+                return route == .sameLan ? .fps120 : .fps60
+            }
+        }
+
+        static func from(fps: TargetFps) -> FpsPreference {
+            switch fps {
+            case .fps30: return .fps30
+            case .fps60: return .fps60
+            case .fps90: return .fps90
+            case .fps120: return .fps120
             }
         }
     }
@@ -147,12 +213,12 @@ enum RemoteProtocol {
             }
         }
 
-        func resolved(forHost host: String) -> Bool {
+        func resolved(for route: NetworkRoute) -> Bool {
             switch self {
             case .on: return true
             case .off: return false
             case .auto:
-                return ConnectionHistoryEntry.classifyTag(host: host) == .lan
+                return route == .sameLan
             }
         }
     }
@@ -163,6 +229,11 @@ enum RemoteProtocol {
         let height: Int
         let rotation: Int
         let locked: Bool
+        let lanIp: String?
+        let lanPrefixLen: Int?
+        let displayRefreshRate: Int?
+        let targetFps: Int?
+        let supportedFps: [Int]?
     }
 
     struct VideoConfig: Codable, Equatable {
@@ -171,6 +242,7 @@ enum RemoteProtocol {
         let height: Int
         let sps: String
         let pps: String
+        let fps: Int?
     }
 
     struct AudioConfig: Codable, Equatable {
@@ -199,6 +271,19 @@ enum RemoteProtocol {
         let preset: String
     }
 
+    struct SetFpsPayload: Codable {
+        let fps: Int
+    }
+
+    struct FpsState: Codable, Equatable {
+        let targetFps: Int
+        let width: Int?
+        let height: Int?
+        let bitrateBps: Int?
+        let ok: Bool
+        let detail: String?
+    }
+
     struct ScreenOffState: Codable, Equatable {
         let off: Bool
         let method: String
@@ -209,6 +294,13 @@ enum RemoteProtocol {
     struct AudioState: Codable, Equatable {
         let enabled: Bool
         let ok: Bool
+        let detail: String?
+    }
+
+    struct ClipboardState: Codable, Equatable {
+        let ok: Bool
+        let direction: String
+        let length: Int?
         let detail: String?
     }
 
@@ -245,6 +337,18 @@ enum RemoteProtocol {
         return encodeFrame(type: .key, payload: payload)
     }
 
+    static func encodeText(_ text: String) -> Data {
+        encodeFrame(type: .text, payload: Data(text.utf8))
+    }
+
+    static func encodeClipboard(_ text: String) -> Data {
+        encodeFrame(type: .clipboard, payload: Data(text.utf8))
+    }
+
+    static func encodeGetClipboard() -> Data {
+        encodeFrame(type: .getClipboard)
+    }
+
     static func encodePing(seq: UInt32) -> Data {
         var payload = Data(capacity: 4)
         var seqBE = seq.bigEndian
@@ -252,15 +356,21 @@ enum RemoteProtocol {
         return encodeFrame(type: .ping, payload: payload)
     }
 
-    static func encodeSetQuality(_ quality: VideoQuality) -> Data {
+    static func encodeSetQuality(_ quality: VideoQuality, fps: TargetFps) -> Data {
         let body = SetQualityPayload(
             width: quality.targetWidth,
-            fps: quality.fps,
+            fps: fps.rawValue,
             bitrateBps: quality.bitrateBps,
             preset: quality.rawValue
         )
         let payload = (try? JSONEncoder().encode(body)) ?? Data()
         return encodeFrame(type: .setQuality, payload: payload)
+    }
+
+    static func encodeSetFps(_ fps: TargetFps) -> Data {
+        let body = SetFpsPayload(fps: fps.rawValue)
+        let payload = (try? JSONEncoder().encode(body)) ?? Data()
+        return encodeFrame(type: .setFps, payload: payload)
     }
 
     static func encodeSetScreenOff(_ off: Bool) -> Data {

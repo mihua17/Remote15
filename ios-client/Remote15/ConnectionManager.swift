@@ -2,10 +2,12 @@ import Foundation
 import Combine
 import Network
 import CryptoKit
+import UIKit
 
 /// Manages TCP NWConnection lifecycle, protocol v1 framing, HMAC-SHA256 handshake,
-/// 2s ping/pong heartbeat with 6s timeout, exponential backoff reconnect, live quality switching,
-/// AAC-LC audio streaming, pseudo screen-off control, and 1s stream stats sampling.
+/// 2s ping/pong heartbeat with 6s timeout, exponential backoff reconnect, live quality & fps switching,
+/// AAC-LC audio streaming, pseudo screen-off control, text commit, bidirectional clipboard,
+/// and 1s stream stats sampling.
 final class ConnectionManager: ObservableObject {
     enum ConnectionState: Equatable {
         case disconnected
@@ -43,14 +45,18 @@ final class ConnectionManager: ObservableObject {
     }
 
     @Published private(set) var state: ConnectionState = .disconnected
+    @Published private(set) var activeRoute: NetworkRoute = .remote
+    @Published private(set) var sameLanCrossCheckHint: Bool = false
     @Published private(set) var deviceInfo: RemoteProtocol.DeviceInfo?
     @Published private(set) var videoConfig: RemoteProtocol.VideoConfig?
     @Published private(set) var audioConfig: RemoteProtocol.AudioConfig?
     @Published private(set) var activeQuality: RemoteProtocol.VideoQuality = .p720
+    @Published private(set) var activeFps: RemoteProtocol.TargetFps = .fps60
     @Published private(set) var audioEnabled: Bool = false
     @Published private(set) var audioStatusNote: String?
     @Published private(set) var screenOff: Bool = false
     @Published private(set) var screenOffMethod: String?
+    @Published private(set) var clipboardFeedback: String?
     @Published private(set) var currentFps: Double = 0
     @Published private(set) var currentBitrateMbps: Double = 0
     @Published private(set) var pingRttMs: Int?
@@ -68,13 +74,17 @@ final class ConnectionManager: ObservableObject {
     private var activeHost: String = ""
     private var activePort: UInt16 = RemoteProtocol.defaultPort
     private var activeToken: Data = Data()
+    private var sessionRoute: NetworkRoute = .remote
+    private var sessionLocalWifi: LocalIPv4Interface?
     private var targetQuality: RemoteProtocol.VideoQuality = .p720
+    private var targetFps: RemoteProtocol.TargetFps = .fps60
     private var targetAudioEnabled: Bool = false
     private var manualDisconnect = true
     private var authenticated = false
 
     private var reconnectAttempt = 0
     private var reconnectWorkItem: DispatchWorkItem?
+    private var feedbackClearWorkItem: DispatchWorkItem?
     private var pingTimer: DispatchSourceTimer?
     private var statsTimer: DispatchSourceTimer?
     private var pingSeq: UInt32 = 0
@@ -97,8 +107,11 @@ final class ConnectionManager: ObservableObject {
         host: String,
         port: UInt16,
         token: String,
+        route: NetworkRoute,
         initialQuality: RemoteProtocol.VideoQuality,
-        initialAudio: Bool
+        initialFps: RemoteProtocol.TargetFps,
+        initialAudio: Bool,
+        localWifi: LocalIPv4Interface?
     ) {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -123,7 +136,10 @@ final class ConnectionManager: ObservableObject {
             self.activeHost = trimmedHost
             self.activePort = port
             self.activeToken = Data(trimmedToken.utf8)
+            self.sessionRoute = route
+            self.sessionLocalWifi = localWifi
             self.targetQuality = initialQuality
+            self.targetFps = initialFps
             self.targetAudioEnabled = initialAudio
             self.manualDisconnect = false
             self.reconnectAttempt = 0
@@ -136,11 +152,15 @@ final class ConnectionManager: ObservableObject {
                 self.pingRttMs = nil
                 self.currentFps = 0
                 self.currentBitrateMbps = 0
+                self.activeRoute = route
+                self.sameLanCrossCheckHint = false
                 self.activeQuality = initialQuality
+                self.activeFps = initialFps
                 self.audioEnabled = initialAudio
                 self.audioStatusNote = nil
                 self.screenOff = false
                 self.screenOffMethod = nil
+                self.clipboardFeedback = nil
                 self.deviceInfo = nil
                 self.videoConfig = nil
                 self.audioConfig = nil
@@ -173,6 +193,8 @@ final class ConnectionManager: ObservableObject {
                 self.currentBitrateMbps = 0
                 self.screenOff = false
                 self.screenOffMethod = nil
+                self.sameLanCrossCheckHint = false
+                self.clipboardFeedback = nil
             }
         }
     }
@@ -181,11 +203,25 @@ final class ConnectionManager: ObservableObject {
         netQueue.async { [weak self] in
             guard let self = self else { return }
             self.targetQuality = quality
+            let fps = self.targetFps
             self.updateUI {
                 self.activeQuality = quality
             }
             guard self.authenticated, let conn = self.connection else { return }
-            let frame = RemoteProtocol.encodeSetQuality(quality)
+            let frame = RemoteProtocol.encodeSetQuality(quality, fps: fps)
+            conn.send(content: frame, completion: .contentProcessed { _ in })
+        }
+    }
+
+    func setFps(_ fps: RemoteProtocol.TargetFps) {
+        netQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.targetFps = fps
+            self.updateUI {
+                self.activeFps = fps
+            }
+            guard self.authenticated, let conn = self.connection else { return }
+            let frame = RemoteProtocol.encodeSetFps(fps)
             conn.send(content: frame, completion: .contentProcessed { _ in })
         }
     }
@@ -241,6 +277,26 @@ final class ConnectionManager: ObservableObject {
         }
     }
 
+    func sendText(_ text: String) {
+        guard !text.isEmpty else { return }
+        let frame = RemoteProtocol.encodeText(text)
+        sendRaw(frame)
+    }
+
+    func pushClipboardToAndroid(_ text: String) {
+        guard !text.isEmpty else {
+            showTransientFeedback("iPhone 剪贴板为空")
+            return
+        }
+        let frame = RemoteProtocol.encodeClipboard(text)
+        sendRaw(frame)
+    }
+
+    func pullClipboardFromAndroid() {
+        let frame = RemoteProtocol.encodeGetClipboard()
+        sendRaw(frame)
+    }
+
     func requestKeyframe() {
         let frame = RemoteProtocol.encodeFrame(type: .requestKeyframe)
         sendRaw(frame)
@@ -250,6 +306,18 @@ final class ConnectionManager: ObservableObject {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated, let conn = self.connection else { return }
             conn.send(content: data, completion: .contentProcessed { _ in })
+        }
+    }
+
+    private func showTransientFeedback(_ message: String) {
+        updateUI {
+            self.feedbackClearWorkItem?.cancel()
+            self.clipboardFeedback = message
+            let work = DispatchWorkItem { [weak self] in
+                self?.clipboardFeedback = nil
+            }
+            self.feedbackClearWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
         }
     }
 
@@ -415,8 +483,9 @@ final class ConnectionManager: ObservableObject {
                 lastPongDate = Date()
                 startTimersLocked(conn: conn, gen: gen)
 
-                // Apply desired quality tier and audio preference right away
-                let qualityFrame = RemoteProtocol.encodeSetQuality(targetQuality)
+                // Send set-quality (carrying width + target fps + bitrate) FIRST so daemon starts
+                // the encoder directly in the resolved tier (e.g. 原画 @120fps on same-LAN) with no 720p flash.
+                let qualityFrame = RemoteProtocol.encodeSetQuality(targetQuality, fps: targetFps)
                 conn.send(content: qualityFrame, completion: .contentProcessed { _ in })
                 if targetAudioEnabled {
                     let audioFrame = RemoteProtocol.encodeSetAudio(true)
@@ -428,10 +497,14 @@ final class ConnectionManager: ObservableObject {
                 let connectedHost = activeHost
                 let connectedPort = activePort
                 let appliedQuality = targetQuality
+                let appliedFps = targetFps
                 let appliedAudio = targetAudioEnabled
+                let appliedRoute = sessionRoute
                 updateUI {
                     self.lastError = nil
+                    self.activeRoute = appliedRoute
                     self.activeQuality = appliedQuality
+                    self.activeFps = appliedFps
                     self.audioEnabled = appliedAudio
                     self.audioStatusNote = nil
                     self.screenOff = false
@@ -446,8 +519,14 @@ final class ConnectionManager: ObservableObject {
 
         case .deviceInfo:
             if let info = try? JSONDecoder().decode(RemoteProtocol.DeviceInfo.self, from: payload) {
+                let crossHint = NetworkClassifier.daemonSharesLocalSubnetWhileRemote(
+                    targetHost: activeHost,
+                    localWifi: sessionLocalWifi,
+                    daemonLanIp: info.lanIp
+                )
                 updateUI {
                     self.deviceInfo = info
+                    self.sameLanCrossCheckHint = crossHint
                 }
             }
 
@@ -458,6 +537,9 @@ final class ConnectionManager: ObservableObject {
                 videoDecoder.configure(sps: sps, pps: pps, width: cfg.width, height: cfg.height)
                 updateUI {
                     self.videoConfig = cfg
+                    if let reportedFps = cfg.fps, reportedFps > 0 {
+                        self.activeFps = RemoteProtocol.TargetFps.nearest(to: reportedFps)
+                    }
                 }
             }
 
@@ -498,6 +580,51 @@ final class ConnectionManager: ObservableObject {
                 }
             }
 
+        case .fpsState:
+            if let st = try? JSONDecoder().decode(RemoteProtocol.FpsState.self, from: payload),
+               st.ok, st.targetFps > 0 {
+                let tier = RemoteProtocol.TargetFps.nearest(to: st.targetFps)
+                targetFps = tier
+                updateUI {
+                    self.activeFps = tier
+                }
+            }
+
+        case .clipboard:
+            let text = String(data: payload, encoding: .utf8) ?? ""
+            if text.isEmpty {
+                showTransientFeedback("安卓剪贴板当前为空")
+            } else {
+                DispatchQueue.main.async {
+                    UIPasteboard.general.string = text
+                }
+                showTransientFeedback("已从安卓复制 \(text.count) 字到 iPhone 剪贴板")
+            }
+
+        case .clipboardState:
+            if let st = try? JSONDecoder().decode(RemoteProtocol.ClipboardState.self, from: payload) {
+                switch st.direction {
+                case "set":
+                    if st.ok {
+                        showTransientFeedback("已推送 \(st.length ?? 0) 字到安卓剪贴板")
+                    } else {
+                        showTransientFeedback("推送剪贴板失败：\(st.detail ?? "未知错误")")
+                    }
+                case "text":
+                    if st.ok {
+                        showTransientFeedback("已整段发送 \(st.length ?? 0) 字")
+                    } else {
+                        showTransientFeedback("文本发送失败：\(st.detail ?? "请确认未锁屏")")
+                    }
+                case "get":
+                    if !st.ok {
+                        showTransientFeedback("读取安卓剪贴板受限：\(st.detail ?? "系统权限限制")")
+                    }
+                default:
+                    break
+                }
+            }
+
         case .screenOffState:
             if let st = try? JSONDecoder().decode(RemoteProtocol.ScreenOffState.self, from: payload) {
                 updateUI {
@@ -519,7 +646,7 @@ final class ConnectionManager: ObservableObject {
                 }
             }
 
-        case .auth, .touch, .key, .text, .clipboard, .requestKeyframe, .setQuality, .setScreenOff, .setAudio, .stats:
+        case .auth, .touch, .key, .text, .getClipboard, .requestKeyframe, .setQuality, .setFps, .setScreenOff, .setAudio, .stats:
             break
         }
 

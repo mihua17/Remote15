@@ -2,18 +2,22 @@ import SwiftUI
 import UIKit
 
 /// Full-screen 月遥 (YueYao) remote control session:
-/// aspect-fit H.264 video, UIKit touch overlay, unobtrusive top-left stats capsule,
-/// frosted-glass bottom capsule toolbar, unified control panel (quality/audio/pseudo-off/stats),
-/// haptics, elegant reconnect banner, and portrait/landscape adaptation.
+/// aspect-fit H.264 video, true multi-touch UIKit overlay, top-left stats capsule with route badge,
+/// frosted-glass bottom capsule toolbar, quick text-commit & bidirectional clipboard bar,
+/// unified control panel (quality/fps/audio/pseudo-off/stats/clipboard), haptics, and portrait/landscape adaptation.
 struct RemoteControlView: View {
     @ObservedObject var connection: ConnectionManager
     var onManualQualitySelected: ((RemoteProtocol.VideoQuality) -> Void)?
+    var onManualFpsSelected: ((RemoteProtocol.TargetFps) -> Void)?
     var onManualAudioSelected: ((Bool) -> Void)?
     let onClose: () -> Void
 
     @State private var toolbarCollapsed = false
     @State private var showingControlPanel = false
+    @State private var showingTextBar = false
+    @State private var draftText = ""
     @State private var pulseMoon = false
+    @FocusState private var textFieldFocused: Bool
     @AppStorage("remote15.showStatsOverlay") private var showStatsOverlay = true
 
     private var androidWidth: CGFloat {
@@ -45,13 +49,15 @@ struct RemoteControlView: View {
                 }
                 .ignoresSafeArea()
 
-                // Dismiss backdrop when unified control panel is open
-                if showingControlPanel {
-                    Color.black.opacity(0.35)
+                // Dismiss backdrop when unified control panel or text bar is open
+                if showingControlPanel || showingTextBar {
+                    Color.black.opacity(0.32)
                         .ignoresSafeArea()
                         .onTapGesture {
                             withAnimation(.easeOut(duration: 0.2)) {
                                 showingControlPanel = false
+                                showingTextBar = false
+                                textFieldFocused = false
                             }
                         }
                 }
@@ -61,8 +67,13 @@ struct RemoteControlView: View {
                     alertBanners
                     Spacer()
 
+                    if showingTextBar {
+                        textAndClipboardPanel(isLandscape: isLandscape)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
                     if showingControlPanel {
-                        unifiedControlPanel(isLandscape: isLandscape)
+                        unifiedControlPanel(isLandscape: isLandscape, maxHeight: geo.size.height * 0.72)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
@@ -71,9 +82,6 @@ struct RemoteControlView: View {
                             Spacer()
                         }
                         frostedToolbar(isLandscape: isLandscape)
-                        if !toolbarCollapsed {
-                            // centered in portrait & landscape
-                        }
                     }
                 }
                 .padding(.horizontal, isLandscape ? 20 : 12)
@@ -101,6 +109,12 @@ struct RemoteControlView: View {
                     Circle()
                         .fill(statusColor)
                         .frame(width: 7, height: 7)
+                    Text(connection.activeRoute.label)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(routeColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(routeColor.opacity(0.18), in: Capsule())
                     Text(statsOverlayText)
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(YueYaoTheme.textPrimary.opacity(0.95))
@@ -122,6 +136,24 @@ struct RemoteControlView: View {
     @ViewBuilder
     private var alertBanners: some View {
         VStack(spacing: 8) {
+            if let feedback = connection.clipboardFeedback, !feedback.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.on.clipboard.fill")
+                        .font(.caption)
+                        .foregroundStyle(YueYaoTheme.warmGlow)
+                    Text(feedback)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(YueYaoTheme.textPrimary)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(YueYaoTheme.warmGlow.opacity(0.45), lineWidth: 0.8))
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
             if connection.deviceInfo?.locked == true {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.fill")
@@ -250,130 +282,338 @@ struct RemoteControlView: View {
         }
     }
 
-    private func unifiedControlPanel(isLandscape: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+    private func textAndClipboardPanel(isLandscape: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("月遥控制面板", systemImage: "moon.stars.fill")
-                    .font(.subheadline.weight(.semibold))
+                Label("文本输入与剪贴板", systemImage: "keyboard")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(YueYaoTheme.moonCream)
                 Spacer()
                 Button {
                     withAnimation(.easeOut(duration: 0.18)) {
-                        showingControlPanel = false
+                        showingTextBar = false
+                        textFieldFocused = false
                     }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
+                        .font(.body)
                         .foregroundStyle(YueYaoTheme.textSecondary)
                 }
             }
 
-            // Quality tier pills
-            VStack(alignment: .leading, spacing: 6) {
-                Text("画面清晰度")
-                    .font(.caption)
-                    .foregroundStyle(YueYaoTheme.textSecondary)
-                HStack(spacing: 8) {
-                    ForEach(RemoteProtocol.VideoQuality.allCases) { tier in
-                        let selected = connection.activeQuality == tier
-                        Button {
-                            YueYaoHaptics.medium()
-                            connection.setQuality(tier)
-                            onManualQualitySelected?(tier)
-                        } label: {
-                            Text(tier.title)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(selected ? YueYaoTheme.navyBottom : YueYaoTheme.textPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(
-                                    selected
-                                        ? AnyShapeStyle(YueYaoTheme.primaryGradient)
-                                        : AnyShapeStyle(Color.white.opacity(0.10)),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                )
-                        }
-                        .buttonStyle(.plain)
+            HStack(spacing: 8) {
+                TextField("输入文字（支持中文整段上屏）", text: $draftText)
+                    .focused($textFieldFocused)
+                    .submitLabel(.send)
+                    .onSubmit {
+                        commitDraftText()
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .foregroundStyle(YueYaoTheme.textPrimary)
+
+                Button {
+                    commitDraftText()
+                } label: {
+                    Text("发送")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(YueYaoTheme.navyBottom)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(
+                            YueYaoTheme.primaryGradient,
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        )
+                        .opacity(draftText.isEmpty ? 0.45 : 1.0)
                 }
+                .buttonStyle(.plain)
+                .disabled(draftText.isEmpty)
             }
 
-            // Unified Toggles: Audio, Pseudo-off, Stats Overlay
-            VStack(spacing: 10) {
-                panelToggleRow(
-                    icon: connection.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
-                    title: "系统音频",
-                    subtitle: connection.audioStatusNote ?? (connection.audioEnabled ? "48kHz AAC-LC 实时回传" : "已静音"),
-                    isOn: Binding(
-                        get: { connection.audioEnabled },
-                        set: { newVal in
-                            YueYaoHaptics.light()
-                            connection.setAudioEnabled(newVal)
-                            onManualAudioSelected?(newVal)
-                        }
-                    )
-                )
-
-                panelToggleRow(
-                    icon: connection.screenOff ? "moon.fill" : "moon",
-                    title: "手机伪熄屏",
-                    subtitle: connection.screenOff ? "已熄屏（\(connection.screenOffMethod ?? "已生效")）" : "关闭手机背光继续操控",
-                    isOn: Binding(
-                        get: { connection.screenOff },
-                        set: { newVal in
-                            YueYaoHaptics.medium()
-                            connection.setScreenOff(newVal)
-                        }
-                    )
-                )
-
-                panelToggleRow(
-                    icon: "chart.bar.fill",
-                    title: "性能统计浮层",
-                    subtitle: "左上角显示帧率、码率与延迟",
-                    isOn: Binding(
-                        get: { showStatsOverlay },
-                        set: { newVal in
-                            YueYaoHaptics.light()
-                            showStatsOverlay = newVal
-                        }
-                    )
-                )
-            }
-
-            // Quick Actions
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button {
                     YueYaoHaptics.light()
-                    connection.requestKeyframe()
+                    let text = UIPasteboard.general.string ?? ""
+                    connection.pushClipboardToAndroid(text)
                 } label: {
-                    Label("刷新关键帧", systemImage: "arrow.clockwise")
-                        .font(.caption.weight(.semibold))
+                    Label("iPhone → 安卓剪贴板", systemImage: "arrow.up.doc")
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(YueYaoTheme.textPrimary)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .padding(.vertical, 8)
+                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
 
                 Button {
-                    YueYaoHaptics.warning()
-                    showingControlPanel = false
-                    connection.disconnect()
-                    onClose()
+                    YueYaoHaptics.light()
+                    connection.pullClipboardFromAndroid()
                 } label: {
-                    Label("断开连接", systemImage: "power")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
+                    Label("安卓 → iPhone剪贴板", systemImage: "arrow.down.doc")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(YueYaoTheme.textPrimary)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(YueYaoTheme.coralAccent.opacity(0.85), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .padding(.vertical, 8)
+                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(16)
-        .frame(maxWidth: isLandscape ? 420 : 360)
+        .padding(14)
+        .frame(maxWidth: isLandscape ? 460 : 380)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(YueYaoTheme.cardBorder, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.45), radius: 16, y: 6)
+    }
+
+    private func commitDraftText() {
+        guard !draftText.isEmpty else { return }
+        YueYaoHaptics.medium()
+        connection.sendText(draftText)
+        draftText = ""
+    }
+
+    private func unifiedControlPanel(isLandscape: Bool, maxHeight: CGFloat) -> some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Label("月遥控制面板", systemImage: "moon.stars.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(YueYaoTheme.moonCream)
+                    Text(connection.activeRoute.label)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(routeColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(routeColor.opacity(0.18), in: Capsule())
+                    Spacer()
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            showingControlPanel = false
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(YueYaoTheme.textSecondary)
+                    }
+                }
+
+                if connection.sameLanCrossCheckHint {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(YueYaoTheme.warmGlow)
+                        Text("检测到安卓设备与本机在同一 Wi-Fi 子网，改用局域网 IP 直连可获得原画 120fps 低延迟。")
+                            .font(.caption2)
+                            .foregroundStyle(YueYaoTheme.textSecondary)
+                    }
+                    .padding(8)
+                    .background(YueYaoTheme.warmGlow.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                // Quality tier pills
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("画面清晰度（仅记忆当前「\(connection.activeRoute.label)」偏好）")
+                        .font(.caption)
+                        .foregroundStyle(YueYaoTheme.textSecondary)
+                    HStack(spacing: 8) {
+                        ForEach(RemoteProtocol.VideoQuality.allCases) { tier in
+                            let selected = connection.activeQuality == tier
+                            Button {
+                                YueYaoHaptics.medium()
+                                connection.setQuality(tier)
+                                onManualQualitySelected?(tier)
+                            } label: {
+                                Text(tier.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(selected ? YueYaoTheme.navyBottom : YueYaoTheme.textPrimary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        selected
+                                            ? AnyShapeStyle(YueYaoTheme.primaryGradient)
+                                            : AnyShapeStyle(Color.white.opacity(0.10)),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                // FPS tier pills (30 / 60 / 90 / 120)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("目标帧率")
+                            .font(.caption)
+                            .foregroundStyle(YueYaoTheme.textSecondary)
+                        Spacer()
+                        Text("静止画面自动降频省流量")
+                            .font(.caption2)
+                            .foregroundStyle(YueYaoTheme.textSecondary.opacity(0.8))
+                    }
+                    HStack(spacing: 8) {
+                        ForEach(RemoteProtocol.TargetFps.allCases) { tier in
+                            let selected = connection.activeFps == tier
+                            Button {
+                                YueYaoHaptics.medium()
+                                connection.setFps(tier)
+                                onManualFpsSelected?(tier)
+                            } label: {
+                                Text("\(tier.shortTitle) fps")
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(selected ? YueYaoTheme.navyBottom : YueYaoTheme.textPrimary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        selected
+                                            ? AnyShapeStyle(YueYaoTheme.primaryGradient)
+                                            : AnyShapeStyle(Color.white.opacity(0.10)),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                // Clipboard quick actions
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("文本与双向剪贴板")
+                        .font(.caption)
+                        .foregroundStyle(YueYaoTheme.textSecondary)
+                    HStack(spacing: 8) {
+                        Button {
+                            YueYaoHaptics.light()
+                            let text = UIPasteboard.general.string ?? ""
+                            connection.pushClipboardToAndroid(text)
+                        } label: {
+                            Label("推到安卓", systemImage: "arrow.up.doc")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(YueYaoTheme.textPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            YueYaoHaptics.light()
+                            connection.pullClipboardFromAndroid()
+                        } label: {
+                            Label("从安卓读", systemImage: "arrow.down.doc")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(YueYaoTheme.textPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            YueYaoHaptics.light()
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                showingControlPanel = false
+                                showingTextBar = true
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                textFieldFocused = true
+                            }
+                        } label: {
+                            Label("发文字", systemImage: "keyboard")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(YueYaoTheme.navyBottom)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(YueYaoTheme.primaryGradient, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                // Unified Toggles: Audio, Pseudo-off, Stats Overlay
+                VStack(spacing: 10) {
+                    panelToggleRow(
+                        icon: connection.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                        title: "系统音频",
+                        subtitle: connection.audioStatusNote ?? (connection.audioEnabled ? "48kHz AAC-LC 实时回传" : "已静音"),
+                        isOn: Binding(
+                            get: { connection.audioEnabled },
+                            set: { newVal in
+                                YueYaoHaptics.light()
+                                connection.setAudioEnabled(newVal)
+                                onManualAudioSelected?(newVal)
+                            }
+                        )
+                    )
+
+                    panelToggleRow(
+                        icon: connection.screenOff ? "moon.fill" : "moon",
+                        title: "手机伪熄屏",
+                        subtitle: connection.screenOff ? "已熄屏（\(connection.screenOffMethod ?? "已生效")）" : "关闭手机背光继续操控",
+                        isOn: Binding(
+                            get: { connection.screenOff },
+                            set: { newVal in
+                                YueYaoHaptics.medium()
+                                connection.setScreenOff(newVal)
+                            }
+                        )
+                    )
+
+                    panelToggleRow(
+                        icon: "chart.bar.fill",
+                        title: "性能统计浮层",
+                        subtitle: "左上角显示链路、帧率、码率与延迟",
+                        isOn: Binding(
+                            get: { showStatsOverlay },
+                            set: { newVal in
+                                YueYaoHaptics.light()
+                                showStatsOverlay = newVal
+                            }
+                        )
+                    )
+                }
+
+                // Quick Actions
+                HStack(spacing: 10) {
+                    Button {
+                        YueYaoHaptics.light()
+                        connection.requestKeyframe()
+                    } label: {
+                        Label("刷新关键帧", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(YueYaoTheme.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        YueYaoHaptics.warning()
+                        showingControlPanel = false
+                        showingTextBar = false
+                        connection.disconnect()
+                        onClose()
+                    } label: {
+                        Label("断开连接", systemImage: "power")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(YueYaoTheme.coralAccent.opacity(0.85), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(16)
+        }
+        .frame(maxWidth: isLandscape ? 440 : 370)
+        .frame(maxHeight: maxHeight)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -413,7 +653,7 @@ struct RemoteControlView: View {
     }
 
     private func frostedToolbar(isLandscape: Bool) -> some View {
-        HStack(spacing: isLandscape ? 14 : 11) {
+        HStack(spacing: isLandscape ? 12 : 9) {
             if !toolbarCollapsed {
                 toolbarButton(systemImage: "chevron.backward", label: "返回") {
                     YueYaoHaptics.light()
@@ -426,6 +666,24 @@ struct RemoteControlView: View {
                 toolbarButton(systemImage: "square.on.square", label: "任务") {
                     YueYaoHaptics.light()
                     connection.sendKeyPress(keyCode: RemoteProtocol.AndroidKeyCode.appSwitch)
+                }
+                toolbarButton(
+                    systemImage: "keyboard",
+                    label: "输入",
+                    tint: showingTextBar ? YueYaoTheme.warmGlow : YueYaoTheme.textPrimary
+                ) {
+                    YueYaoHaptics.light()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        showingControlPanel = false
+                        showingTextBar.toggle()
+                    }
+                    if showingTextBar {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            textFieldFocused = true
+                        }
+                    } else {
+                        textFieldFocused = false
+                    }
                 }
                 toolbarButton(
                     systemImage: connection.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash",
@@ -444,12 +702,15 @@ struct RemoteControlView: View {
                 ) {
                     YueYaoHaptics.medium()
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        showingTextBar = false
+                        textFieldFocused = false
                         showingControlPanel.toggle()
                     }
                 }
                 toolbarButton(systemImage: "xmark.circle", label: "断开", tint: YueYaoTheme.coralAccent) {
                     YueYaoHaptics.warning()
                     showingControlPanel = false
+                    showingTextBar = false
                     connection.disconnect()
                     onClose()
                 }
@@ -460,6 +721,8 @@ struct RemoteControlView: View {
                 withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                     if !toolbarCollapsed {
                         showingControlPanel = false
+                        showingTextBar = false
+                        textFieldFocused = false
                     }
                     toolbarCollapsed.toggle()
                 }
@@ -471,7 +734,7 @@ struct RemoteControlView: View {
             }
             .accessibilityLabel(toolbarCollapsed ? "展开工具栏" : "收起工具栏")
         }
-        .padding(.horizontal, toolbarCollapsed ? 10 : 14)
+        .padding(.horizontal, toolbarCollapsed ? 10 : 13)
         .padding(.vertical, 7)
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(
@@ -489,14 +752,23 @@ struct RemoteControlView: View {
         Button(action: action) {
             VStack(spacing: 2) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: 15, weight: .medium))
                 Text(label)
                     .font(.system(size: 9, weight: .medium))
             }
             .foregroundStyle(tint)
-            .frame(minWidth: 34)
+            .frame(minWidth: 31)
         }
         .buttonStyle(.plain)
+    }
+
+    private var routeColor: Color {
+        switch connection.activeRoute {
+        case .sameLan:
+            return Color(red: 0.42, green: 0.90, blue: 0.62)
+        case .remote:
+            return Color(red: 0.56, green: 0.76, blue: 1.0)
+        }
     }
 
     private var statusColor: Color {
@@ -519,7 +791,7 @@ struct RemoteControlView: View {
             if let cfg = connection.videoConfig {
                 parts.append("\(cfg.width)×\(cfg.height)")
             }
-            parts.append(String(format: "%.0f fps", connection.currentFps))
+            parts.append(String(format: "%.0f/%dfps", connection.currentFps, connection.activeFps.rawValue))
             parts.append(String(format: "%.1f Mbps", connection.currentBitrateMbps))
             if let rtt = connection.pingRttMs {
                 parts.append("\(rtt) ms")

@@ -22,14 +22,20 @@ struct ConnectionHistoryEntry: Codable, Identifiable, Equatable {
         Self.classifyTag(host: host)
     }
 
+    /// Computes live route classification (同局域网 / 远程) against the current Wi-Fi interface.
+    func route(localWifi: LocalIPv4Interface?) -> NetworkRoute {
+        NetworkClassifier.classify(targetHost: host, localWifi: localWifi)
+    }
+
     static func classifyTag(host: String) -> HostTag {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("192.168.") || trimmed.hasPrefix("10.") {
-            return .lan
-        }
-        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
-        if parts.count >= 2, parts[0] == "172", let second = Int(parts[1]), (16...31).contains(second) {
-            return .lan
+        if let ip = NetworkClassifier.parseIPv4(trimmed) {
+            if NetworkClassifier.isPrivateRFC1918(ip) {
+                return .lan
+            }
+            if (ip & 0xFFC0_0000) == 0x6440_0000 { // 100.64.0.0/10 Tailscale CGNAT
+                return .tailscale
+            }
         }
         if trimmed.hasPrefix("100.") {
             return .tailscale

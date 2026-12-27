@@ -1,15 +1,48 @@
 import SwiftUI
+import Network
+
+/// Watches iOS network path updates and refreshes `en0` Wi-Fi IP + netmask snapshots.
+final class WifiInterfaceMonitor: ObservableObject {
+    @Published private(set) var wifiInterface: LocalIPv4Interface? = NetworkClassifier.currentWifiInterface()
+
+    private let monitor = NWPathMonitor()
+    private let queue = DispatchQueue(label: "com.dandan.remote15.wifiMonitor")
+
+    init() {
+        monitor.pathUpdateHandler = { [weak self] _ in
+            self?.refresh()
+        }
+        monitor.start(queue: queue)
+    }
+
+    deinit {
+        monitor.cancel()
+    }
+
+    func refresh() {
+        let latest = NetworkClassifier.currentWifiInterface()
+        DispatchQueue.main.async { [weak self] in
+            if self?.wifiInterface != latest {
+                self?.wifiInterface = latest
+            }
+        }
+    }
+}
 
 /// 月遥 (YueYao) connection screen styled with deep navy night, warm orange glow,
-/// crescent moon motif, card-based history with LAN/Tailscale tags, and Keychain token storage.
+/// crescent moon motif, live same-LAN / remote subnet classification, per-route
+/// independent manual preferences, card-based history, and Keychain token storage.
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var connection = ConnectionManager()
     @StateObject private var historyStore = ConnectionHistoryStore()
+    @StateObject private var wifiMonitor = WifiInterfaceMonitor()
 
     @State private var host: String = ConnectionPreferences.loadHost()
     @State private var portText: String = ConnectionPreferences.loadPort()
-    @State private var qualityPref: RemoteProtocol.QualityPreference = ConnectionPreferences.loadQualityPreference()
-    @State private var audioPref: RemoteProtocol.AudioPreference = ConnectionPreferences.loadAudioPreference()
+    @State private var qualityPref: RemoteProtocol.QualityPreference = .auto
+    @State private var fpsPref: RemoteProtocol.FpsPreference = .auto
+    @State private var audioPref: RemoteProtocol.AudioPreference = .auto
     @State private var token: String = KeychainHelper.loadToken()
     @State private var showToken = false
     @State private var showingRemote = false
@@ -18,12 +51,20 @@ struct ContentView: View {
         UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    private var currentRoute: NetworkRoute {
+        NetworkClassifier.classify(targetHost: host, localWifi: wifiMonitor.wifiInterface)
+    }
+
     private var resolvedQuality: RemoteProtocol.VideoQuality {
-        qualityPref.resolved(forHost: host)
+        qualityPref.resolved(for: currentRoute)
+    }
+
+    private var resolvedFps: RemoteProtocol.TargetFps {
+        fpsPref.resolved(for: currentRoute)
     }
 
     private var resolvedAudio: Bool {
-        audioPref.resolved(forHost: host)
+        audioPref.resolved(for: currentRoute)
     }
 
     private var canConnect: Bool {
@@ -123,25 +164,50 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .onAppear {
-            qualityPref = ConnectionPreferences.loadQualityPreference()
-            audioPref = ConnectionPreferences.loadAudioPreference()
+            wifiMonitor.refresh()
+            reloadPreferences(for: currentRoute)
             bindAuthHistoryCallback()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                wifiMonitor.refresh()
+            }
+        }
+        .onChange(of: currentRoute) { newRoute in
+            // Load the independent preference bucket for this route without ever overwriting stored choices
+            reloadPreferences(for: newRoute)
         }
         .fullScreenCover(isPresented: $showingRemote) {
             RemoteControlView(
                 connection: connection,
                 onManualQualitySelected: { quality in
+                    let route = connection.activeRoute
                     let pref = RemoteProtocol.QualityPreference.from(quality: quality)
-                    qualityPref = pref
-                    ConnectionPreferences.saveQualityPreference(pref)
+                    ConnectionPreferences.saveQualityPreference(pref, for: route)
+                    if route == currentRoute {
+                        qualityPref = pref
+                    }
+                },
+                onManualFpsSelected: { fps in
+                    let route = connection.activeRoute
+                    let pref = RemoteProtocol.FpsPreference.from(fps: fps)
+                    ConnectionPreferences.saveFpsPreference(pref, for: route)
+                    if route == currentRoute {
+                        fpsPref = pref
+                    }
                 },
                 onManualAudioSelected: { enabled in
+                    let route = connection.activeRoute
                     let pref: RemoteProtocol.AudioPreference = enabled ? .on : .off
-                    audioPref = pref
-                    ConnectionPreferences.saveAudioPreference(pref)
+                    ConnectionPreferences.saveAudioPreference(pref, for: route)
+                    if route == currentRoute {
+                        audioPref = pref
+                    }
                 },
                 onClose: {
                     showingRemote = false
+                    wifiMonitor.refresh()
+                    reloadPreferences(for: currentRoute)
                 }
             )
         }
@@ -182,7 +248,7 @@ struct ContentView: View {
                         .font(.subheadline)
                         .foregroundStyle(YueYaoTheme.moonCream)
                 }
-                Text("低延迟远程控屏 · 局域网 / Tailscale")
+                Text("低延迟远程控屏 · 同局域网 / 远程")
                     .font(.caption)
                     .foregroundStyle(YueYaoTheme.textSecondary)
             }
@@ -193,7 +259,7 @@ struct ContentView: View {
 
     private var connectionCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Host + Port row
+            // Host + Port + Token rows
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     Image(systemName: "network")
@@ -205,6 +271,9 @@ struct ContentView: View {
                         .keyboardType(.numbersAndPunctuation)
                         .font(.body.monospaced())
                         .foregroundStyle(YueYaoTheme.textPrimary)
+                    if !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        routeBadge(for: currentRoute)
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 11)
@@ -258,47 +327,78 @@ struct ContentView: View {
                 .background(YueYaoTheme.fieldBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            // Quality & Audio Preferences
+            // Route classification summary + per-route preferences
             VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: currentRoute == .sameLan ? "wifi" : "globe")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(routeColor(for: currentRoute))
+                    Text("链路判定：\(currentRoute.label)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(routeColor(for: currentRoute))
+                    Spacer()
+                    Text(wifiMonitor.wifiInterface == nil ? "未连 Wi-Fi" : "Wi-Fi 子网已检测")
+                        .font(.caption2)
+                        .foregroundStyle(YueYaoTheme.textSecondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(routeColor(for: currentRoute).opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                // Quality preference (per-route)
                 HStack {
                     Label("画质", systemImage: "sparkles.tv")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(YueYaoTheme.moonCream)
                     Spacer()
-                    Text(resolvedQuality.title)
+                    Text(qualityPref == .auto ? "自动 → \(resolvedQuality.title)" : resolvedQuality.title)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(YueYaoTheme.warmGlow)
                 }
-                Picker("画质", selection: $qualityPref) {
+                Picker("画质", selection: qualityBinding) {
                     ForEach(RemoteProtocol.QualityPreference.allCases) { pref in
                         Text(pref.title).tag(pref)
                     }
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: qualityPref) { newVal in
-                    ConnectionPreferences.saveQualityPreference(newVal)
-                }
 
+                // FPS preference (per-route)
+                HStack {
+                    Label("帧率上限", systemImage: "speedometer")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(YueYaoTheme.moonCream)
+                    Spacer()
+                    Text(fpsPref == .auto ? "自动 → \(resolvedFps.title)" : resolvedFps.title)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(YueYaoTheme.warmGlow)
+                }
+                Picker("帧率", selection: fpsBinding) {
+                    ForEach(RemoteProtocol.FpsPreference.allCases) { pref in
+                        Text(pref.title).tag(pref)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                // Audio preference (per-route)
                 HStack {
                     Label("系统音频", systemImage: resolvedAudio ? "speaker.wave.2.fill" : "speaker.slash")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(YueYaoTheme.moonCream)
                     Spacer()
-                    Text(resolvedAudio ? "连接后开启 (AAC)" : "连接后静音")
+                    Text(audioPref == .auto
+                         ? (resolvedAudio ? "自动 → 开启 (AAC)" : "自动 → 静音")
+                         : (resolvedAudio ? "开启 (AAC)" : "静音"))
                         .font(.caption2)
                         .foregroundStyle(YueYaoTheme.textSecondary)
                 }
-                Picker("音频", selection: $audioPref) {
+                Picker("音频", selection: audioBinding) {
                     ForEach(RemoteProtocol.AudioPreference.allCases) { pref in
                         Text(pref.title).tag(pref)
                     }
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: audioPref) { newVal in
-                    ConnectionPreferences.saveAudioPreference(newVal)
-                }
 
-                Text("自动策略：局域网默认原画 + 开启音频，Tailscale / 远程默认 720p + 静音。")
+                Text("自动默认：同局域网 = 原画 + 120fps + 有声；远程 = 720p + 60fps + 静音。两类链路的手动设置独立记忆。")
                     .font(.caption2)
                     .foregroundStyle(YueYaoTheme.textSecondary)
             }
@@ -347,64 +447,124 @@ struct ContentView: View {
     }
 
     private func historyRowCard(_ entry: ConnectionHistoryEntry) -> some View {
-        Button {
-            YueYaoHaptics.light()
-            host = entry.host
-            portText = String(entry.port)
-        } label: {
-            HStack(spacing: 12) {
-                Circle()
-                    .fill(tagColor(for: entry.tag).opacity(0.2))
-                    .frame(width: 36, height: 36)
-                    .overlay(
-                        Image(systemName: entry.tag == .lan ? "wifi" : (entry.tag == .tailscale ? "globe" : "server.rack"))
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(tagColor(for: entry.tag))
-                    )
+        let entryRoute = entry.route(localWifi: wifiMonitor.wifiInterface)
+        return HStack(spacing: 12) {
+            Button {
+                YueYaoHaptics.light()
+                host = entry.host
+                portText = String(entry.port)
+                reloadPreferences(for: entryRoute)
+            } label: {
+                HStack(spacing: 12) {
+                    Circle()
+                        .fill(routeColor(for: entryRoute).opacity(0.2))
+                        .frame(width: 36, height: 36)
+                        .overlay(
+                            Image(systemName: entryRoute == .sameLan ? "wifi" : (entry.tag == .tailscale ? "globe" : "server.rack"))
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(routeColor(for: entryRoute))
+                        )
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(entry.host)
-                        .font(.body.monospaced())
-                        .foregroundStyle(YueYaoTheme.textPrimary)
-                        .lineLimit(1)
-                    Text("端口 \(entry.port)")
-                        .font(.caption2)
-                        .foregroundStyle(YueYaoTheme.textSecondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.host)
+                            .font(.body.monospaced())
+                            .foregroundStyle(YueYaoTheme.textPrimary)
+                            .lineLimit(1)
+                        Text("端口 \(entry.port) · \(entry.tag.rawValue)")
+                            .font(.caption2)
+                            .foregroundStyle(YueYaoTheme.textSecondary)
+                    }
+
+                    Spacer()
+
+                    routeBadge(for: entryRoute)
                 }
-
-                Spacer()
-
-                Text(entry.tag.rawValue)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(tagColor(for: entry.tag))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(tagColor(for: entry.tag).opacity(0.16), in: Capsule())
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .background(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(YueYaoTheme.cardSurface.opacity(0.82))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 15, style: .continuous)
-                            .stroke(YueYaoTheme.cardBorder.opacity(0.75), lineWidth: 0.8)
-                    )
-            )
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+
+            // Quick-connect button goes through the exact same connect-time classification & default resolution path
+            Button {
+                YueYaoHaptics.medium()
+                host = entry.host
+                portText = String(entry.port)
+                startSession(targetHost: entry.host, targetPort: entry.port)
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(YueYaoTheme.navyBottom)
+                    .frame(width: 30, height: 30)
+                    .background(YueYaoTheme.primaryGradient, in: Circle())
+                    .opacity(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.35 : 1.0)
+            }
+            .buttonStyle(.plain)
+            .disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .accessibilityLabel("直接连接 \(entry.host)")
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .fill(YueYaoTheme.cardSurface.opacity(0.82))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .stroke(YueYaoTheme.cardBorder.opacity(0.75), lineWidth: 0.8)
+                )
+        )
     }
 
-    private func tagColor(for tag: ConnectionHistoryEntry.HostTag) -> Color {
-        switch tag {
-        case .lan:
-            return YueYaoTheme.warmGlow
-        case .tailscale:
+    private func routeBadge(for route: NetworkRoute) -> some View {
+        Text(route.label)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(routeColor(for: route))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(routeColor(for: route).opacity(0.18), in: Capsule())
+    }
+
+    private func routeColor(for route: NetworkRoute) -> Color {
+        switch route {
+        case .sameLan:
+            return Color(red: 0.42, green: 0.90, blue: 0.62)
+        case .remote:
             return Color(red: 0.56, green: 0.76, blue: 1.0)
-        case .host:
-            return YueYaoTheme.textSecondary
         }
+    }
+
+    private var qualityBinding: Binding<RemoteProtocol.QualityPreference> {
+        Binding(
+            get: { qualityPref },
+            set: { newVal in
+                qualityPref = newVal
+                ConnectionPreferences.saveQualityPreference(newVal, for: currentRoute)
+            }
+        )
+    }
+
+    private var fpsBinding: Binding<RemoteProtocol.FpsPreference> {
+        Binding(
+            get: { fpsPref },
+            set: { newVal in
+                fpsPref = newVal
+                ConnectionPreferences.saveFpsPreference(newVal, for: currentRoute)
+            }
+        )
+    }
+
+    private var audioBinding: Binding<RemoteProtocol.AudioPreference> {
+        Binding(
+            get: { audioPref },
+            set: { newVal in
+                audioPref = newVal
+                ConnectionPreferences.saveAudioPreference(newVal, for: currentRoute)
+            }
+        )
+    }
+
+    private func reloadPreferences(for route: NetworkRoute) {
+        qualityPref = ConnectionPreferences.loadQualityPreference(for: route)
+        fpsPref = ConnectionPreferences.loadFpsPreference(for: route)
+        audioPref = ConnectionPreferences.loadAudioPreference(for: route)
     }
 
     private func bindAuthHistoryCallback() {
@@ -413,16 +573,32 @@ struct ContentView: View {
         }
     }
 
-    private func startSession() {
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Unified session entry point used by both the main Connect button and history-entry quick-connect.
+    /// Always classifies at connect time from the FINAL target address + fresh `en0` Wi-Fi interface,
+    /// then resolves per-route preferences without ever overwriting saved manual choices.
+    private func startSession(targetHost: String? = nil, targetPort: UInt16? = nil) {
+        let cleanHost = (targetHost ?? host).trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        let port = parsedPort ?? RemoteProtocol.defaultPort
-        let initialQuality = qualityPref.resolved(forHost: cleanHost)
-        let initialAudio = audioPref.resolved(forHost: cleanHost)
+        let port = targetPort ?? parsedPort ?? RemoteProtocol.defaultPort
+        guard !cleanHost.isEmpty, !cleanToken.isEmpty, port > 0 else { return }
+
+        let freshWifi = NetworkClassifier.currentWifiInterface()
+        let finalRoute = NetworkClassifier.classify(targetHost: cleanHost, localWifi: freshWifi)
+
+        let qPref = ConnectionPreferences.loadQualityPreference(for: finalRoute)
+        let fPref = ConnectionPreferences.loadFpsPreference(for: finalRoute)
+        let aPref = ConnectionPreferences.loadAudioPreference(for: finalRoute)
+
+        let initialQuality = qPref.resolved(for: finalRoute)
+        let initialFps = fPref.resolved(for: finalRoute)
+        let initialAudio = aPref.resolved(for: finalRoute)
+
+        // Keep UI pickers synced to the final route's persisted settings
+        qualityPref = qPref
+        fpsPref = fPref
+        audioPref = aPref
 
         ConnectionPreferences.save(host: cleanHost, port: port)
-        ConnectionPreferences.saveQualityPreference(qualityPref)
-        ConnectionPreferences.saveAudioPreference(audioPref)
         KeychainHelper.saveToken(cleanToken)
         bindAuthHistoryCallback()
 
@@ -431,8 +607,11 @@ struct ContentView: View {
             host: cleanHost,
             port: port,
             token: cleanToken,
+            route: finalRoute,
             initialQuality: initialQuality,
-            initialAudio: initialAudio
+            initialFps: initialFps,
+            initialAudio: initialAudio,
+            localWifi: freshWifi
         )
     }
 }
