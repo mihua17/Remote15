@@ -27,9 +27,9 @@
 - **原生 iOS 客户端「月遥」（SwiftUI, iOS 16+）**：
   - 深蓝夜色 + 暖橙光晕 + 弯月主题，支持竖屏与横屏自适应布局及触觉反馈（Haptics）。
   - `NWConnection` 低延迟 TCP（`TCP_NODELAY`）、`AVSampleBufferDisplayLayer` 硬解渲染与 `AVAudioEngine` + `AVAudioConverter` 低延迟 AAC 播放（小抖动缓冲 + 粗粒度时间戳音画同步，音量跟随系统）。
-  - **子网级同局域网检测 + 分链路偏好记忆**：通过 `getifaddrs` 读取 iPhone `en0` Wi-Fi IP 与子网掩码，仅当目标为 RFC1918 私有地址且与本机 Wi-Fi 处于同一子网时判定为 **同局域网**（默认 **原画 + 120 fps + 音频开启**）；Tailscale `100.x`、不同子网私有地址或无 Wi-Fi 均判定为 **远程**（默认 **720p + 60 fps + 音频关闭**）。连接页与控屏左上角均实时显示 `同局域网` / `远程` 标签；两类链路的手动偏好独立持久化，手动选择始终优先且绝不被自动策略覆盖。服务端 `device-info` 亦附带自身局域网 IP 辅助交叉提示。
+  - **真同局域网判定 + 诊断日志 + 分链路偏好记忆**：连接前按 `en0` 与拨号地址给出预判标签；连接后由服务端 `device-info` 上报本机 `wlan` 私有 IPv4 列表（`lanIps`，排除 Tailscale `100.x` 与回环），iPhone 以 `en0` IP + 掩码逐项核验——即使经 Tailscale `100.x` 连接，只要双方同处同一 Wi-Fi 子网即自动判定为 **`同局域网`** 并在自动模式下升级至 **原画 + 120 fps + 音频开启**（手动选择绝不被覆盖）；跨子网或无 Wi-Fi 保持 **`远程`** 默认 **720p + 60 fps + 静音**。内置持久化 **诊断日志页**（保留最近 500 条、不含 Token），支持一键复制与系统分享导出纯文本。
   - **卡片式连接历史**：成功鉴权后自动保存主机与端口（最多 10 条，最近优先去重），实时显示 `同局域网` / `远程` 标签，支持点选回填、一键直连（同样走连接时最终地址分类逻辑）、左滑删除与一键清空；配对 token 仅存 iOS Keychain。
-  - **磨砂玻璃悬浮工具栏 + 统一控制面板 + 文本/剪贴板快捷栏**：单手切换画质、30/60/90/120 帧率、系统音频、手机伪熄屏（`0x34`/`0x35`）、整段文字发送、iPhone↔安卓剪贴板手动互传、性能统计浮层与刷新关键帧。
+  - **可拖动边缘吸附悬浮工具栏与弯月浮球 + 统一控制面板 + 文本/剪贴板快捷栏**：展开工具栏左侧带独立拖动手柄（亦支持长按后拖动，绝不与按钮点击冲突），收起后的弯月浮球支持自由拖动并自动吸附最近边缘，竖屏/横屏分别记忆停靠位置；单手切换画质、30/60/90/120 帧率、系统音频、持久伪熄屏（`0x34`/`0x35`，断开与守护重启后保持，仅显式关闭或物理亮屏恢复）、诊断日志、整段文字发送与双向剪贴板。
   - **真多点触控采集**：UIKit 多点触控层支持并发多指（含边缘容错与指针清理），支持双指缩放与双指滑动。
   - **断线保护**：每 2s 心跳 `ping/pong`（6s 超时），断线时保留最后一帧并按指数退避自动重连。
 - **KernelSU / Magisk 开机自启模块**：带 3 秒自愈 watchdog 循环的 `YueYao-ksu-module.zip` 模块包，不改动任何防火墙规则。
@@ -44,7 +44,7 @@ flowchart TB
         ENC["MediaCodec H.264 硬编\n原画/720p/480p · 30/60/90/120fps 动态切换"]
         AUD["AudioRecord (REMOTE_SUBMIX)\n48kHz Stereo -> AAC-LC 128kbps"]
         INJ["InputManagerGlobal + IClipboard\n多点触控 / 按键 / 整段上屏 / 双向剪贴板"]
-        BL["PseudoScreenOff\nsysfs 背光 0 / framework 降级 + 断线自动恢复"]
+        BL["PseudoScreenOff\nsysfs 背光 0 / framework 降级 + 磁盘持久化"]
         SRV["Remote15Daemon\nTCP :28183 / HMAC-SHA256 / 协议 v1"]
         CAP --> ENC --> SRV
         AUD --> SRV
@@ -123,8 +123,8 @@ python tools\test_client.py --host <phone-lan-ip> --port 28183 --token-file .loc
 # 四档帧率切换（30/60/90/120）
 python tools\test_client.py --host <phone-lan-ip> --port 28183 --token-file .local-token --initial-quality native --fps-sequence 30,60,90,120 --tier-seconds 4
 
-# 子网分类器单元测试（Swift）
-swiftc ios-client\Remote15\NetworkClassifier.swift tools\test_network_classifier.swift -o build\test_network_classifier && .\build\test_network_classifier
+# 子网分类器、诊断日志与工具栏布局单元测试（Swift）
+swiftc ios-client\Remote15\NetworkClassifier.swift ios-client\Remote15\DiagnosticLogStore.swift ios-client\Remote15\ToolbarLayoutMath.swift tools\test_network_classifier.swift -o build\test_network_classifier && .\build\test_network_classifier
 ```
 
 停止手动守护进程：

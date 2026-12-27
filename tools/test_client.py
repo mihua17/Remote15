@@ -217,6 +217,13 @@ def has_annexb_start_code(data: bytes) -> bool:
     return data.startswith(b"\x00\x00\x00\x01") or data.startswith(b"\x00\x00\x01")
 
 
+def mask_ip(ip: str) -> str:
+    parts = ip.split(".")
+    if len(parts) == 4:
+        return f"{parts[0]}.{parts[1]}.x.x"
+    return "<masked>"
+
+
 def load_token(path: str) -> bytes:
     with open(path, "r", encoding="utf-8") as f:
         token = f.read().strip()
@@ -268,6 +275,11 @@ def main() -> int:
         type=float,
         default=0.0,
         help="Briefly enable pseudo screen-off for N seconds (<=8s), verify frames, then restore immediately",
+    )
+    parser.add_argument(
+        "--pseudo-off-set",
+        choices=["on", "off"],
+        help="Explicitly set persistent pseudo screen-off ON or OFF (does NOT auto-restore on disconnect)",
     )
     parser.add_argument(
         "--audio",
@@ -362,6 +374,7 @@ def main() -> int:
         # Pseudo-off schedule
         pseudo_on_sent = False
         pseudo_off_sent = False
+        pseudo_set_sent = False
         pseudo_on_time = start_t + 1.0
         pseudo_restore_time = pseudo_on_time + args.pseudo_off_seconds
         pseudo_active = False
@@ -421,6 +434,12 @@ def main() -> int:
                     next_fps_idx += 1
                     next_fps_t = now + args.tier_seconds
 
+                if args.pseudo_off_set and not pseudo_set_sent and (now - start_t) >= 0.4:
+                    want = (args.pseudo_off_set == "on")
+                    send_screen_off(sock, want)
+                    print(f"[t={now - start_t:.2f}s] Sent persistent set-screen-off {'ON' if want else 'OFF'}")
+                    pseudo_set_sent = True
+
                 if args.pseudo_off_seconds > 0:
                     if not pseudo_on_sent and now >= pseudo_on_time:
                         send_screen_off(sock, True)
@@ -475,6 +494,8 @@ def main() -> int:
                 if msg_type == MSG_DEVICE_INFO:
                     device_info = json.loads(payload.decode("utf-8"))
                     has_lan = bool(device_info.get("lanIp"))
+                    raw_lan_ips = device_info.get("lanIps")
+                    masked_list = [mask_ip(ip) for ip in raw_lan_ips] if isinstance(raw_lan_ips, list) else None
                     print(
                         "device-info: "
                         f"model={device_info.get('model')} "
@@ -484,7 +505,9 @@ def main() -> int:
                         f"targetFps={device_info.get('targetFps')} "
                         f"supportedFps={device_info.get('supportedFps')} "
                         f"locked={device_info.get('locked')} "
-                        f"lanIp={'<present>/' + str(device_info.get('lanPrefixLen', '')) if has_lan else 'none'}"
+                        f"lanIp={'<present>/' + str(device_info.get('lanPrefixLen', '')) if has_lan else 'none'} "
+                        f"lanIps={masked_list} "
+                        f"screenOff={device_info.get('screenOff')}({device_info.get('screenOffMethod')})"
                     )
                 elif msg_type == MSG_VIDEO_CONFIG:
                     if current_tier is not None:
