@@ -44,6 +44,7 @@ enum KeychainHelper {
 enum ConnectionPreferences {
     private static let hostKey = "remote15.host"
     private static let portKey = "remote15.port"
+    private static let qualityPrefKey = "remote15.qualityPref"
 
     static func loadHost() -> String {
         UserDefaults.standard.string(forKey: hostKey) ?? ""
@@ -60,5 +61,17 @@ enum ConnectionPreferences {
     static func save(host: String, port: UInt16) {
         UserDefaults.standard.set(host, forKey: hostKey)
         UserDefaults.standard.set(Int(port), forKey: portKey)
+    }
+
+    static func loadQualityPreference() -> RemoteProtocol.QualityPreference {
+        guard let raw = UserDefaults.standard.string(forKey: qualityPrefKey),
+              let pref = RemoteProtocol.QualityPreference(rawValue: raw) else {
+            return .auto
+        }
+        return pref
+    }
+
+    static func saveQualityPreference(_ pref: RemoteProtocol.QualityPreference) {
+        UserDefaults.standard.set(pref.rawValue, forKey: qualityPrefKey)
     }
 }

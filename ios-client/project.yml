@@ -24,7 +24,7 @@ targets:
     info:
       path: Remote15/Info.plist
       properties:
-        CFBundleDisplayName: Remote15
+        CFBundleDisplayName: 月遥
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

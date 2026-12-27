@@ -2,12 +2,15 @@ import SwiftUI
 import UIKit
 
 /// Full-screen remote control session: aspect-fit H.264 display, touch overlay,
-/// non-intrusive floating toolbar at the bottom edge, and clear status/locked overlays.
+/// unobtrusive corner stats overlay (default on, toggleable), live quality switcher,
+/// pseudo screen-off toggle, and collapsible bottom floating toolbar.
 struct RemoteControlView: View {
     @ObservedObject var connection: ConnectionManager
+    var onManualQualitySelected: ((RemoteProtocol.VideoQuality) -> Void)?
     let onClose: () -> Void
 
     @State private var toolbarCollapsed = false
+    @AppStorage("remote15.showStatsOverlay") private var showStatsOverlay = true
 
     private var androidWidth: CGFloat {
         CGFloat(connection.deviceInfo?.width ?? 1200)
@@ -35,9 +38,9 @@ struct RemoteControlView: View {
             }
             .ignoresSafeArea()
 
-            // Non-blocking status / locked banners (top safe area, away from center)
-            VStack {
-                topStatusOverlay
+            VStack(spacing: 8) {
+                topOverlayBar
+                alertBanners
                 Spacer()
                 floatingToolbar
             }
@@ -54,22 +57,31 @@ struct RemoteControlView: View {
     }
 
     @ViewBuilder
-    private var topStatusOverlay: some View {
-        VStack(spacing: 8) {
-            // Compact status pill
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 8, height: 8)
-                Text(statusPillText)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.9))
-                    .lineLimit(1)
+    private var topOverlayBar: some View {
+        HStack {
+            if showStatsOverlay || connection.state != .connected {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 7, height: 7)
+                    Text(statsOverlayText)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(.black.opacity(0.48), in: Capsule())
+                .allowsHitTesting(false)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(.black.opacity(0.45), in: Capsule())
+            Spacer()
+        }
+        .padding(.top, 4)
+    }
 
+    @ViewBuilder
+    private var alertBanners: some View {
+        VStack(spacing: 8) {
             if connection.deviceInfo?.locked == true {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.fill")
@@ -134,11 +146,10 @@ struct RemoteControlView: View {
                 .background(.red.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
             }
         }
-        .padding(.top, 4)
     }
 
     private var floatingToolbar: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 11) {
             if !toolbarCollapsed {
                 toolbarButton(systemImage: "chevron.backward", label: "返回") {
                     connection.sendKeyPress(keyCode: RemoteProtocol.AndroidKeyCode.back)
@@ -149,9 +160,56 @@ struct RemoteControlView: View {
                 toolbarButton(systemImage: "square.on.square", label: "任务") {
                     connection.sendKeyPress(keyCode: RemoteProtocol.AndroidKeyCode.appSwitch)
                 }
-                toolbarButton(systemImage: "arrow.clockwise", label: "关键帧") {
-                    connection.requestKeyframe()
+
+                Menu {
+                    Section("画质切换") {
+                        ForEach(RemoteProtocol.VideoQuality.allCases) { tier in
+                            Button {
+                                connection.setQuality(tier)
+                                onManualQualitySelected?(tier)
+                            } label: {
+                                if connection.activeQuality == tier {
+                                    Label(tier.detailLabel, systemImage: "checkmark")
+                                } else {
+                                    Text(tier.detailLabel)
+                                }
+                            }
+                        }
+                    }
+                    Section("显示与调试") {
+                        Button {
+                            showStatsOverlay.toggle()
+                        } label: {
+                            Label(
+                                showStatsOverlay ? "隐藏性能统计" : "显示性能统计",
+                                systemImage: showStatsOverlay ? "eye.slash" : "chart.bar"
+                            )
+                        }
+                        Button {
+                            connection.requestKeyframe()
+                        } label: {
+                            Label("请求关键帧", systemImage: "arrow.clockwise")
+                        }
+                    }
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 16, weight: .medium))
+                        Text(connection.activeQuality.title)
+                            .font(.system(size: 9))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(minWidth: 34)
                 }
+
+                toolbarButton(
+                    systemImage: connection.screenOff ? "moon.fill" : "moon",
+                    label: connection.screenOff ? "已熄屏" : "伪熄屏",
+                    tint: connection.screenOff ? .yellow : .white
+                ) {
+                    connection.toggleScreenOff()
+                }
+
                 toolbarButton(systemImage: "xmark.circle", label: "断开", tint: .red) {
                     connection.disconnect()
                     onClose()
@@ -166,11 +224,11 @@ struct RemoteControlView: View {
                 Image(systemName: toolbarCollapsed ? "chevron.up" : "chevron.down")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.85))
-                    .frame(width: 28, height: 28)
+                    .frame(width: 26, height: 28)
             }
             .accessibilityLabel(toolbarCollapsed ? "展开工具栏" : "收起工具栏")
         }
-        .padding(.horizontal, toolbarCollapsed ? 10 : 14)
+        .padding(.horizontal, toolbarCollapsed ? 10 : 12)
         .padding(.vertical, 6)
         .background(.ultraThinMaterial.opacity(0.85), in: Capsule())
         .environment(\.colorScheme, .dark)
@@ -190,7 +248,7 @@ struct RemoteControlView: View {
                     .font(.system(size: 9))
             }
             .foregroundStyle(tint)
-            .frame(minWidth: 36)
+            .frame(minWidth: 34)
         }
     }
 
@@ -207,17 +265,22 @@ struct RemoteControlView: View {
         }
     }
 
-    private var statusPillText: String {
+    private var statsOverlayText: String {
         switch connection.state {
         case .connected:
             var parts: [String] = []
             if let cfg = connection.videoConfig {
                 parts.append("\(cfg.width)×\(cfg.height)")
             }
+            parts.append(String(format: "%.0f fps", connection.currentFps))
+            parts.append(String(format: "%.1f Mbps", connection.currentBitrateMbps))
             if let rtt = connection.pingRttMs {
-                parts.append("\(rtt)ms")
+                parts.append("\(rtt) ms")
             }
-            return parts.isEmpty ? "已连接" : parts.joined(separator: " · ")
+            if connection.screenOff {
+                parts.append("熄屏")
+            }
+            return parts.joined(separator: " · ")
         default:
             return connection.state.statusText
         }

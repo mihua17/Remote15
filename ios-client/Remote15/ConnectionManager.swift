@@ -1,9 +1,11 @@
 import Foundation
+import Combine
 import Network
 import CryptoKit
 
 /// Manages TCP NWConnection lifecycle, protocol v1 framing, HMAC-SHA256 handshake,
-/// 2s ping/pong heartbeat with 6s timeout, exponential backoff reconnect, and control sending.
+/// 2s ping/pong heartbeat with 6s timeout, exponential backoff reconnect, live quality switching,
+/// pseudo screen-off control, and 1s client-side stream stats sampling.
 final class ConnectionManager: ObservableObject {
     enum ConnectionState: Equatable {
         case disconnected
@@ -43,6 +45,11 @@ final class ConnectionManager: ObservableObject {
     @Published private(set) var state: ConnectionState = .disconnected
     @Published private(set) var deviceInfo: RemoteProtocol.DeviceInfo?
     @Published private(set) var videoConfig: RemoteProtocol.VideoConfig?
+    @Published private(set) var activeQuality: RemoteProtocol.VideoQuality = .p720
+    @Published private(set) var screenOff: Bool = false
+    @Published private(set) var screenOffMethod: String?
+    @Published private(set) var currentFps: Double = 0
+    @Published private(set) var currentBitrateMbps: Double = 0
     @Published private(set) var pingRttMs: Int?
     @Published private(set) var lastError: String?
 
@@ -57,15 +64,22 @@ final class ConnectionManager: ObservableObject {
     private var activeHost: String = ""
     private var activePort: UInt16 = RemoteProtocol.defaultPort
     private var activeToken: Data = Data()
+    private var targetQuality: RemoteProtocol.VideoQuality = .p720
     private var manualDisconnect = true
     private var authenticated = false
 
     private var reconnectAttempt = 0
     private var reconnectWorkItem: DispatchWorkItem?
     private var pingTimer: DispatchSourceTimer?
+    private var statsTimer: DispatchSourceTimer?
     private var pingSeq: UInt32 = 0
     private var pendingPings: [UInt32: Date] = [:]
     private var lastPongDate = Date()
+
+    // 1s stats accumulators (accessed strictly on netQueue)
+    private var windowFrames: Int = 0
+    private var windowBytes: Int = 0
+    private var windowStartDate = Date()
 
     init() {
         videoDecoder.onRequestKeyframe = { [weak self] in
@@ -73,13 +87,13 @@ final class ConnectionManager: ObservableObject {
         }
     }
 
-    func connect(host: String, port: UInt16, token: String) {
+    func connect(host: String, port: UInt16, token: String, initialQuality: RemoteProtocol.VideoQuality) {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedHost.isEmpty else {
             updateUI {
-                self.lastError = "请输入小米 15 的 IP 地址"
-                self.state = .failed("请输入小米 15 的 IP 地址")
+                self.lastError = "请输入安卓设备 IP 地址"
+                self.state = .failed("请输入安卓设备 IP 地址")
             }
             return
         }
@@ -97,12 +111,18 @@ final class ConnectionManager: ObservableObject {
             self.activeHost = trimmedHost
             self.activePort = port
             self.activeToken = Data(trimmedToken.utf8)
+            self.targetQuality = initialQuality
             self.manualDisconnect = false
             self.reconnectAttempt = 0
             self.videoDecoder.reset(removeImage: true)
             self.updateUI {
                 self.lastError = nil
                 self.pingRttMs = nil
+                self.currentFps = 0
+                self.currentBitrateMbps = 0
+                self.activeQuality = initialQuality
+                self.screenOff = false
+                self.screenOffMethod = nil
                 self.deviceInfo = nil
                 self.videoConfig = nil
             }
@@ -129,8 +149,34 @@ final class ConnectionManager: ObservableObject {
             self.updateUI {
                 self.state = .disconnected
                 self.pingRttMs = nil
+                self.currentFps = 0
+                self.currentBitrateMbps = 0
+                self.screenOff = false
+                self.screenOffMethod = nil
             }
         }
+    }
+
+    func setQuality(_ quality: RemoteProtocol.VideoQuality) {
+        netQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.targetQuality = quality
+            self.updateUI {
+                self.activeQuality = quality
+            }
+            guard self.authenticated, let conn = self.connection else { return }
+            let frame = RemoteProtocol.encodeSetQuality(quality)
+            conn.send(content: frame, completion: .contentProcessed { _ in })
+        }
+    }
+
+    func setScreenOff(_ off: Bool) {
+        let frame = RemoteProtocol.encodeSetScreenOff(off)
+        sendRaw(frame)
+    }
+
+    func toggleScreenOff() {
+        setScreenOff(!screenOff)
     }
 
     func sendTouch(action: RemoteProtocol.TouchAction, pointerId: UInt8, x: Float, y: Float) {
@@ -167,7 +213,7 @@ final class ConnectionManager: ObservableObject {
         generation &+= 1
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
-        stopPingTimerLocked()
+        stopTimersLocked()
         authenticated = false
         receiveBuffer.removeAll(keepingCapacity: false)
         connection?.stateUpdateHandler = nil
@@ -323,13 +369,22 @@ final class ConnectionManager: ObservableObject {
                 authenticated = true
                 reconnectAttempt = 0
                 lastPongDate = Date()
-                startPingTimerLocked(conn: conn, gen: gen)
+                startTimersLocked(conn: conn, gen: gen)
+
+                // Apply desired quality tier right away (triggers video-config + keyframe on daemon)
+                let qualityFrame = RemoteProtocol.encodeSetQuality(targetQuality)
+                conn.send(content: qualityFrame, completion: .contentProcessed { _ in })
                 let reqKf = RemoteProtocol.encodeFrame(type: .requestKeyframe)
                 conn.send(content: reqKf, completion: .contentProcessed { _ in })
+
                 let connectedHost = activeHost
                 let connectedPort = activePort
+                let appliedQuality = targetQuality
                 updateUI {
                     self.lastError = nil
+                    self.activeQuality = appliedQuality
+                    self.screenOff = false
+                    self.screenOffMethod = nil
                     self.state = .connected
                     self.onAuthenticated?(connectedHost, connectedPort)
                 }
@@ -349,7 +404,7 @@ final class ConnectionManager: ObservableObject {
             if let cfg = try? JSONDecoder().decode(RemoteProtocol.VideoConfig.self, from: payload),
                let sps = Data(base64Encoded: cfg.sps),
                let pps = Data(base64Encoded: cfg.pps) {
-                videoDecoder.configure(sps: sps, pps: pps)
+                videoDecoder.configure(sps: sps, pps: pps, width: cfg.width, height: cfg.height)
                 updateUI {
                     self.videoConfig = cfg
                 }
@@ -357,7 +412,17 @@ final class ConnectionManager: ObservableObject {
 
         case .videoFrame:
             if let vf = RemoteProtocol.parseVideoFrame(payload) {
+                windowFrames += 1
+                windowBytes += vf.annexB.count
                 videoDecoder.decode(annexB: vf.annexB, ptsUs: vf.ptsUs, keyFrame: vf.keyFrame)
+            }
+
+        case .screenOffState:
+            if let st = try? JSONDecoder().decode(RemoteProtocol.ScreenOffState.self, from: payload) {
+                updateUI {
+                    self.screenOff = st.off
+                    self.screenOffMethod = st.method
+                }
             }
 
         case .ping:
@@ -373,22 +438,25 @@ final class ConnectionManager: ObservableObject {
                 }
             }
 
-        case .auth, .touch, .key, .text, .clipboard, .requestKeyframe, .setQuality, .stats:
+        case .auth, .touch, .key, .text, .clipboard, .requestKeyframe, .setQuality, .setScreenOff, .stats:
             break
         }
 
         return true
     }
 
-    private func startPingTimerLocked(conn: NWConnection, gen: UInt64) {
-        stopPingTimerLocked()
+    private func startTimersLocked(conn: NWConnection, gen: UInt64) {
+        stopTimersLocked()
         pingSeq = 0
         pendingPings.removeAll()
         lastPongDate = Date()
+        windowFrames = 0
+        windowBytes = 0
+        windowStartDate = Date()
 
-        let timer = DispatchSource.makeTimerSource(queue: netQueue)
-        timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
-        timer.setEventHandler { [weak self] in
+        let ping = DispatchSource.makeTimerSource(queue: netQueue)
+        ping.schedule(deadline: .now() + 2.0, repeating: 2.0)
+        ping.setEventHandler { [weak self] in
             guard let self = self, self.generation == gen, self.authenticated else { return }
             if Date().timeIntervalSince(self.lastPongDate) > 6.0 {
                 self.handleDisconnectLocked(reason: "心跳超时（6s 无 pong）", gen: gen)
@@ -404,14 +472,37 @@ final class ConnectionManager: ObservableObject {
             let frame = RemoteProtocol.encodePing(seq: seq)
             conn.send(content: frame, completion: .contentProcessed { _ in })
         }
-        pingTimer = timer
-        timer.resume()
+        pingTimer = ping
+        ping.resume()
+
+        let stats = DispatchSource.makeTimerSource(queue: netQueue)
+        stats.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        stats.setEventHandler { [weak self] in
+            guard let self = self, self.generation == gen, self.authenticated else { return }
+            let now = Date()
+            let dt = max(0.1, now.timeIntervalSince(self.windowStartDate))
+            let fps = Double(self.windowFrames) / dt
+            let mbps = (Double(self.windowBytes) * 8.0) / dt / 1_000_000.0
+            self.windowFrames = 0
+            self.windowBytes = 0
+            self.windowStartDate = now
+            self.updateUI {
+                self.currentFps = fps
+                self.currentBitrateMbps = mbps
+            }
+        }
+        statsTimer = stats
+        stats.resume()
     }
 
-    private func stopPingTimerLocked() {
+    private func stopTimersLocked() {
         pingTimer?.cancel()
         pingTimer = nil
+        statsTimer?.cancel()
+        statsTimer = nil
         pendingPings.removeAll()
+        windowFrames = 0
+        windowBytes = 0
     }
 
     private func failNonRetryableLocked(_ message: String) {
@@ -421,6 +512,9 @@ final class ConnectionManager: ObservableObject {
             self.lastError = message
             self.state = .failed(message)
             self.pingRttMs = nil
+            self.currentFps = 0
+            self.currentBitrateMbps = 0
+            self.screenOff = false
         }
     }
 
@@ -434,6 +528,9 @@ final class ConnectionManager: ObservableObject {
             updateUI {
                 self.state = .disconnected
                 self.pingRttMs = nil
+                self.currentFps = 0
+                self.currentBitrateMbps = 0
+                self.screenOff = false
             }
             return
         }
@@ -445,6 +542,9 @@ final class ConnectionManager: ObservableObject {
         updateUI {
             self.lastError = reason
             self.pingRttMs = nil
+            self.currentFps = 0
+            self.currentBitrateMbps = 0
+            self.screenOff = false
             self.state = .reconnecting(attempt: attemptSnapshot, delaySeconds: delay)
         }
 

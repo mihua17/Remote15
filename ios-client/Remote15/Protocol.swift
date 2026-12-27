@@ -1,7 +1,7 @@
 import Foundation
 import CryptoKit
 
-/// Remote15 protocol v1 definitions and framing helpers.
+/// Remote15 (月遥) protocol v1 definitions and framing helpers.
 /// Matches protocol/PROTOCOL.md and android-server/daemon/src/.../Protocol.java exactly.
 enum RemoteProtocol {
     static let defaultPort: UInt16 = 28183
@@ -27,6 +27,8 @@ enum RemoteProtocol {
         case pong = 0x31
         case requestKeyframe = 0x32
         case setQuality = 0x33
+        case setScreenOff = 0x34
+        case screenOffState = 0x35
         case stats = 0x3F
     }
 
@@ -46,6 +48,87 @@ enum RemoteProtocol {
         static let home: Int32 = 3
         static let back: Int32 = 4
         static let appSwitch: Int32 = 187
+    }
+
+    enum VideoQuality: String, CaseIterable, Identifiable, Codable {
+        case native = "native"
+        case p720 = "720p"
+        case p480 = "480p"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .native: return "原画"
+            case .p720: return "720p"
+            case .p480: return "480p"
+            }
+        }
+
+        var detailLabel: String {
+            switch self {
+            case .native: return "原画 (1200p · 14 Mbps)"
+            case .p720: return "720p (6 Mbps)"
+            case .p480: return "480p (2.5 Mbps)"
+            }
+        }
+
+        var targetWidth: Int {
+            switch self {
+            case .native: return 1200
+            case .p720: return 720
+            case .p480: return 480
+            }
+        }
+
+        var fps: Int { 60 }
+
+        var bitrateBps: Int {
+            switch self {
+            case .native: return 14_000_000
+            case .p720: return 6_000_000
+            case .p480: return 2_500_000
+            }
+        }
+    }
+
+    enum QualityPreference: String, CaseIterable, Identifiable {
+        case auto = "auto"
+        case native = "native"
+        case p720 = "720p"
+        case p480 = "480p"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .auto: return "自动"
+            case .native: return "原画"
+            case .p720: return "720p"
+            case .p480: return "480p"
+            }
+        }
+
+        func resolved(forHost host: String) -> VideoQuality {
+            switch self {
+            case .native:
+                return .native
+            case .p720:
+                return .p720
+            case .p480:
+                return .p480
+            case .auto:
+                return ConnectionHistoryEntry.classifyTag(host: host) == .lan ? .native : .p720
+            }
+        }
+
+        static func from(quality: VideoQuality) -> QualityPreference {
+            switch quality {
+            case .native: return .native
+            case .p720: return .p720
+            case .p480: return .p480
+            }
+        }
     }
 
     struct DeviceInfo: Codable, Equatable {
@@ -68,6 +151,20 @@ enum RemoteProtocol {
         let ptsUs: Int64
         let keyFrame: Bool
         let annexB: Data
+    }
+
+    struct SetQualityPayload: Codable {
+        let width: Int
+        let fps: Int
+        let bitrateBps: Int
+        let preset: String
+    }
+
+    struct ScreenOffState: Codable, Equatable {
+        let off: Bool
+        let method: String
+        let ok: Bool
+        let detail: String?
     }
 
     static func encodeFrame(type: Msg, payload: Data = Data()) -> Data {
@@ -108,6 +205,21 @@ enum RemoteProtocol {
         var seqBE = seq.bigEndian
         withUnsafeBytes(of: &seqBE) { payload.append(contentsOf: $0) }
         return encodeFrame(type: .ping, payload: payload)
+    }
+
+    static func encodeSetQuality(_ quality: VideoQuality) -> Data {
+        let body = SetQualityPayload(
+            width: quality.targetWidth,
+            fps: quality.fps,
+            bitrateBps: quality.bitrateBps,
+            preset: quality.rawValue
+        )
+        let payload = (try? JSONEncoder().encode(body)) ?? Data()
+        return encodeFrame(type: .setQuality, payload: payload)
+    }
+
+    static func encodeSetScreenOff(_ off: Bool) -> Data {
+        encodeFrame(type: .setScreenOff, payload: Data([off ? 1 : 0]))
     }
 
     static func authResponse(token: Data, challenge: Data) -> Data {

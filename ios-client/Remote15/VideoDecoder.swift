@@ -15,6 +15,8 @@ final class VideoDecoder {
     private var formatDescription: CMVideoFormatDescription?
     private var lastSps: Data?
     private var lastPps: Data?
+    private var lastWidth: Int = 0
+    private var lastHeight: Int = 0
     private var awaitingKeyframe = true
     private var lastErrorRequestTime: Date = .distantPast
     private var failureObserver: NSObjectProtocol?
@@ -46,14 +48,18 @@ final class VideoDecoder {
         }
     }
 
-    func configure(sps: Data, pps: Data) {
+    func configure(sps: Data, pps: Data, width: Int = 0, height: Int = 0) {
         let cleanSps = Self.extractSingleNal(from: sps, expectedType: 7) ?? Self.stripStartCode(sps)
         let cleanPps = Self.extractSingleNal(from: pps, expectedType: 8) ?? Self.stripStartCode(pps)
         guard !cleanSps.isEmpty, !cleanPps.isEmpty else { return }
 
         queue.async { [weak self] in
             guard let self = self else { return }
-            if self.lastSps == cleanSps, self.lastPps == cleanPps, self.formatDescription != nil {
+            if self.lastSps == cleanSps,
+               self.lastPps == cleanPps,
+               self.lastWidth == width,
+               self.lastHeight == height,
+               self.formatDescription != nil {
                 return
             }
             guard let desc = Self.makeFormatDescription(sps: cleanSps, pps: cleanPps) else {
@@ -62,6 +68,8 @@ final class VideoDecoder {
             }
             self.lastSps = cleanSps
             self.lastPps = cleanPps
+            self.lastWidth = width
+            self.lastHeight = height
             self.formatDescription = desc
             self.awaitingKeyframe = true
             if let layer = self.displayLayer {
@@ -152,6 +160,8 @@ final class VideoDecoder {
             self.formatDescription = nil
             self.lastSps = nil
             self.lastPps = nil
+            self.lastWidth = 0
+            self.lastHeight = 0
             self.awaitingKeyframe = true
             if let layer = self.displayLayer {
                 if removeImage {

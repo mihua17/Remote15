@@ -1,18 +1,23 @@
 import SwiftUI
 
-/// Connection entry screen with persisted host/port (UserDefaults), host history, and pairing token (Keychain).
+/// Connection entry screen with persisted host/port, host history, quality picker, and Keychain token.
 struct ContentView: View {
     @StateObject private var connection = ConnectionManager()
     @StateObject private var historyStore = ConnectionHistoryStore()
 
     @State private var host: String = ConnectionPreferences.loadHost()
     @State private var portText: String = ConnectionPreferences.loadPort()
+    @State private var qualityPref: RemoteProtocol.QualityPreference = ConnectionPreferences.loadQualityPreference()
     @State private var token: String = KeychainHelper.loadToken()
     @State private var showToken = false
     @State private var showingRemote = false
 
     private var parsedPort: UInt16? {
         UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private var resolvedQuality: RemoteProtocol.VideoQuality {
+        qualityPref.resolved(forHost: host)
     }
 
     private var canConnect: Bool {
@@ -58,6 +63,24 @@ struct ContentView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                }
+
+                Section {
+                    Picker("画质", selection: $qualityPref) {
+                        ForEach(RemoteProtocol.QualityPreference.allCases) { pref in
+                            Text(pref.title).tag(pref)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: qualityPref) { newValue in
+                        ConnectionPreferences.saveQualityPreference(newValue)
+                    }
+
+                    Text(qualityHintText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("默认画质")
                 }
 
                 Section {
@@ -128,21 +151,37 @@ struct ContentView: View {
                 }
 
                 Section("说明") {
-                    Text("主机与历史记录保存在本地设置，配对 token 仅保存在 iOS Keychain。手机锁定时仅显示锁定状态，解锁后自动恢复控制。")
+                    Text("主机、历史记录与画质偏好保存在本地设置，配对 token 仅保存在 iOS Keychain。手机锁定时仅显示锁定状态，解锁后自动恢复控制。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("Remote15")
+            .navigationTitle("月遥")
             .onAppear {
+                qualityPref = ConnectionPreferences.loadQualityPreference()
                 bindAuthHistoryCallback()
             }
             .fullScreenCover(isPresented: $showingRemote) {
-                RemoteControlView(connection: connection) {
-                    showingRemote = false
-                }
+                RemoteControlView(
+                    connection: connection,
+                    onManualQualitySelected: { quality in
+                        let pref = RemoteProtocol.QualityPreference.from(quality: quality)
+                        qualityPref = pref
+                        ConnectionPreferences.saveQualityPreference(pref)
+                    },
+                    onClose: {
+                        showingRemote = false
+                    }
+                )
             }
         }
+    }
+
+    private var qualityHintText: String {
+        if qualityPref == .auto {
+            return "自动策略：局域网默认原画，Tailscale / 远程默认 720p（当前将使用 \(resolvedQuality.detailLabel)）"
+        }
+        return "已手动指定：\(resolvedQuality.detailLabel)（手动选择优先于自动策略）"
     }
 
     private func tagColor(for tag: ConnectionHistoryEntry.HostTag) -> Color {
@@ -166,12 +205,14 @@ struct ContentView: View {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = parsedPort ?? RemoteProtocol.defaultPort
+        let initialQuality = qualityPref.resolved(forHost: cleanHost)
 
         ConnectionPreferences.save(host: cleanHost, port: port)
+        ConnectionPreferences.saveQualityPreference(qualityPref)
         KeychainHelper.saveToken(cleanToken)
         bindAuthHistoryCallback()
 
         showingRemote = true
-        connection.connect(host: cleanHost, port: port, token: cleanToken)
+        connection.connect(host: cleanHost, port: port, token: cleanToken, initialQuality: initialQuality)
     }
 }
