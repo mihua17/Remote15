@@ -3,38 +3,79 @@ package com.dandan.remote15.daemon;
 import android.os.Build;
 import android.os.IBinder;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.util.Enumeration;
 
 /**
- * Queries display geometry, rotation, device model, and lockscreen state via Android system services.
+ * Queries display geometry, rotation, refresh rate, device model, lockscreen state,
+ * and local Wi-Fi LAN IPv4 address via Android system services.
  */
 public final class DeviceState {
+    public static final int[] SUPPORTED_FPS_TIERS = new int[]{30, 60, 90, 120};
+
     public static final class DisplayInfoSnapshot {
         public final String model;
         public final int width;
         public final int height;
         public final int rotation;
         public final boolean locked;
+        public final String lanIp;
+        public final int lanPrefixLen;
+        public final int displayRefreshRate;
 
-        public DisplayInfoSnapshot(String model, int width, int height, int rotation, boolean locked) {
+        public DisplayInfoSnapshot(
+                String model,
+                int width,
+                int height,
+                int rotation,
+                boolean locked,
+                String lanIp,
+                int lanPrefixLen,
+                int displayRefreshRate
+        ) {
             this.model = model;
             this.width = width;
             this.height = height;
             this.rotation = rotation;
             this.locked = locked;
+            this.lanIp = lanIp;
+            this.lanPrefixLen = lanPrefixLen;
+            this.displayRefreshRate = displayRefreshRate;
         }
 
-        public JSONObject toJson() throws JSONException {
+        public JSONObject toJson(int currentTargetFps) throws JSONException {
             JSONObject obj = new JSONObject();
             obj.put("model", model);
             obj.put("width", width);
             obj.put("height", height);
             obj.put("rotation", rotation);
             obj.put("locked", locked);
+            if (lanIp != null && !lanIp.isEmpty()) {
+                obj.put("lanIp", lanIp);
+                if (lanPrefixLen > 0) {
+                    obj.put("lanPrefixLen", lanPrefixLen);
+                }
+            }
+            if (displayRefreshRate > 0) {
+                obj.put("displayRefreshRate", displayRefreshRate);
+            }
+            if (currentTargetFps > 0) {
+                obj.put("targetFps", currentTargetFps);
+            }
+            JSONArray fpsArr = new JSONArray();
+            for (int f : SUPPORTED_FPS_TIERS) {
+                fpsArr.put(f);
+            }
+            obj.put("supportedFps", fpsArr);
             return obj;
         }
     }
@@ -94,6 +135,7 @@ public final class DeviceState {
         int width = 1200;
         int height = 2670;
         int rotation = 0;
+        int refreshRate = 60;
         if (displayManagerGlobal != null && getDisplayInfoMethod != null) {
             try {
                 Object displayInfo = getDisplayInfoMethod.invoke(displayManagerGlobal, 0);
@@ -110,17 +152,88 @@ public final class DeviceState {
                         height = h;
                         rotation = r;
                     }
+                    try {
+                        Method grr = cls.getMethod("getRefreshRate");
+                        Object rateObj = grr.invoke(displayInfo);
+                        if (rateObj instanceof Number) {
+                            int rr = Math.round(((Number) rateObj).floatValue());
+                            if (rr > 0) refreshRate = rr;
+                        }
+                    } catch (Throwable ignored) {
+                        try {
+                            Field rrf = cls.getField("renderFrameRate");
+                            int rr = Math.round(rrf.getFloat(displayInfo));
+                            if (rr > 0) refreshRate = rr;
+                        } catch (Throwable ignored2) {}
+                    }
                 }
             } catch (Throwable t) {
                 Remote15Daemon.log("WARN: getDisplayInfo(0) failed: " + t);
             }
         }
         String model = Build.MODEL != null && !Build.MODEL.isEmpty() ? Build.MODEL : "android";
-        return new DisplayInfoSnapshot(model, width, height, rotation, isKeyguardLocked());
+        String[] lanInfo = detectLanIpv4();
+        String lanIp = lanInfo != null ? lanInfo[0] : null;
+        int lanPrefixLen = lanInfo != null ? Integer.parseInt(lanInfo[1]) : 0;
+        return new DisplayInfoSnapshot(model, width, height, rotation, isKeyguardLocked(), lanIp, lanPrefixLen, refreshRate);
     }
 
     /**
-     * Computes even-aligned encode dimensions targeting 720px on the shorter side
+     * Detects the device's primary Wi-Fi RFC1918 private IPv4 address (preferring wlan0).
+     * Excludes loopback, tun/Tailscale, and cellular interfaces.
+     */
+    private static String[] detectLanIpv4() {
+        String[] bestWlan0 = null;
+        String[] bestWlan = null;
+        String[] bestOther = null;
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface nif = ifaces.nextElement();
+                if (!nif.isUp() || nif.isLoopback() || nif.isPointToPoint()) {
+                    continue;
+                }
+                String name = nif.getName();
+                if (name == null) continue;
+                String lower = name.toLowerCase(java.util.Locale.US);
+                if (lower.startsWith("tun") || lower.startsWith("rmnet") || lower.startsWith("ccmni")
+                        || lower.startsWith("dummy") || lower.startsWith("p2p")) {
+                    continue;
+                }
+                for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                    InetAddress addr = ia.getAddress();
+                    if (!(addr instanceof Inet4Address)) continue;
+                    byte[] b = addr.getAddress();
+                    if (!isRfc1918(b)) continue;
+                    String ipStr = addr.getHostAddress();
+                    String prefix = String.valueOf(ia.getNetworkPrefixLength());
+                    if ("wlan0".equals(lower)) {
+                        bestWlan0 = new String[]{ipStr, prefix};
+                    } else if (lower.startsWith("wlan") || lower.startsWith("eth")) {
+                        if (bestWlan == null) bestWlan = new String[]{ipStr, prefix};
+                    } else {
+                        if (bestOther == null) bestOther = new String[]{ipStr, prefix};
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (bestWlan0 != null) return bestWlan0;
+        if (bestWlan != null) return bestWlan;
+        return bestOther;
+    }
+
+    private static boolean isRfc1918(byte[] b) {
+        if (b == null || b.length != 4) return false;
+        int b0 = b[0] & 0xFF;
+        int b1 = b[1] & 0xFF;
+        if (b0 == 10) return true;
+        if (b0 == 172 && b1 >= 16 && b1 <= 31) return true;
+        if (b0 == 192 && b1 == 168) return true;
+        return false;
+    }
+
+    /**
+     * Computes even-aligned encode dimensions targeting targetShortSide on the shorter side
      * (e.g., 1200x2670 -> 720x1602, 2670x1200 -> 1602x720).
      */
     public static int[] computeEncodeSize(int displayW, int displayH, int targetShortSide) {

@@ -8,7 +8,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 /**
- * Remote15 protocol v1 constants and frame I/O.
+ * Remote15 (月遥) protocol v1 constants and frame I/O.
  * Matches protocol/PROTOCOL.md exactly.
  */
 public final class Protocol {
@@ -32,6 +32,8 @@ public final class Protocol {
     public static final byte MSG_KEY = 0x21;
     public static final byte MSG_TEXT = 0x22;
     public static final byte MSG_CLIPBOARD = 0x23;
+    public static final byte MSG_GET_CLIPBOARD = 0x24;
+    public static final byte MSG_CLIPBOARD_STATE = 0x25;
 
     public static final byte MSG_PING = 0x30;
     public static final byte MSG_PONG = 0x31;
@@ -41,6 +43,8 @@ public final class Protocol {
     public static final byte MSG_SCREEN_OFF_STATE = 0x35;
     public static final byte MSG_SET_AUDIO = 0x36;
     public static final byte MSG_AUDIO_STATE = 0x37;
+    public static final byte MSG_SET_FPS = 0x38;
+    public static final byte MSG_FPS_STATE = 0x39;
     public static final byte MSG_STATS = 0x3F;
 
     public static final int TOUCH_DOWN = 0;

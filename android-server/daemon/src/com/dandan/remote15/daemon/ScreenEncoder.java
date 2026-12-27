@@ -21,6 +21,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Mirrors display 0 via DisplayManager.createVirtualDisplay onto a MediaCodec H.264 encoder Surface.
+ * Supports target frame-rate tiers 30 / 60 / 90 / 120 via KEY_FRAME_RATE, KEY_MAX_FPS_TO_ENCODER,
+ * and KEY_OPERATING_RATE (with graceful fallback to base MediaFormat if vendor rejects optional keys).
  */
 public final class ScreenEncoder {
     public interface Listener {
@@ -84,18 +86,27 @@ public final class ScreenEncoder {
     }
 
     private void configureCodec(MediaCodec mc) {
-        MediaFormat full = buildFormat(true);
+        MediaFormat full = buildFormat(true, true);
         try {
             mc.configure(full, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             return;
         } catch (Throwable t) {
-            Remote15Daemon.log("WARN: Full low-latency MediaCodec configure failed (" + t + "), retrying base format");
+            Remote15Daemon.log("WARN: Full low-latency+operatingRate MediaCodec configure failed ("
+                    + t.getClass().getSimpleName() + "), retrying without operatingRate");
         }
-        MediaFormat base = buildFormat(false);
+        MediaFormat noOpRate = buildFormat(true, false);
+        try {
+            mc.configure(noOpRate, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            return;
+        } catch (Throwable t) {
+            Remote15Daemon.log("WARN: Low-latency MediaCodec configure failed ("
+                    + t.getClass().getSimpleName() + "), retrying base format");
+        }
+        MediaFormat base = buildFormat(false, false);
         mc.configure(base, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
     }
 
-    private MediaFormat buildFormat(boolean includeLowLatency) {
+    private MediaFormat buildFormat(boolean includeLowLatency, boolean includeOperatingRate) {
         MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps);
@@ -103,6 +114,9 @@ public final class ScreenEncoder {
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
         format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L); // 100ms repeat on static screen
         format.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, (float) fps);
+        if (includeOperatingRate) {
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, fps);
+        }
         if (includeLowLatency) {
             format.setInteger(MediaFormat.KEY_PRIORITY, 0); // realtime
             format.setInteger("low-latency", 1);
@@ -282,12 +296,13 @@ public final class ScreenEncoder {
         cfg.put("codec", "h264");
         cfg.put("width", width);
         cfg.put("height", height);
+        cfg.put("fps", fps);
         cfg.put("sps", Base64.encodeToString(cachedSps, Base64.NO_WRAP));
         cfg.put("pps", Base64.encodeToString(cachedPps, Base64.NO_WRAP));
         listener.onVideoConfig(cfg.toString().getBytes(StandardCharsets.UTF_8));
         sentSps = Arrays.copyOf(cachedSps, cachedSps.length);
         sentPps = Arrays.copyOf(cachedPps, cachedPps.length);
-        Remote15Daemon.log("Sent video-config: h264 " + width + "x" + height
+        Remote15Daemon.log("Sent video-config: h264 " + width + "x" + height + " @" + fps + "fps"
                 + " sps=" + cachedSps.length + "B pps=" + cachedPps.length + "B");
     }
 
