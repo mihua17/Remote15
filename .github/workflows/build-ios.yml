@@ -1,21 +1,56 @@
 name: build-ios-unsigned
-# 与 Coda 同款思路：CI 出未签名 IPA，蛋蛋自签安装。骨架，Phase 1 在仓库里调通。
+# 与 Coda 同款思路：手动触发 CI 出未签名 IPA，供自签/AltStore/SideStore 安装。
 on:
   workflow_dispatch:
+
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
       - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Generate project
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
         working-directory: ios-client
         run: xcodegen generate
-      - name: Build unsigned
+
+      - name: Build unsigned Release app
         working-directory: ios-client
         run: |
-          xcodebuild -project Remote15.xcodeproj -scheme Remote15 \
-            -configuration Release -sdk iphoneos \
-            CODE_SIGNING_ALLOWED=NO build
-      # TODO(Phase1): 打包 .app 为 IPA 并上传 artifact
+          xcodebuild \
+            -project Remote15.xcodeproj \
+            -scheme Remote15 \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        working-directory: ios-client
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/Remote15.app"
+          test -d "$APP_PATH"
+          rm -rf dist
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          (cd dist && zip -r -y Remote15.ipa Payload)
+          ls -lh dist/Remote15.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Remote15-unsigned-ipa
+          path: ios-client/dist/Remote15.ipa
+          if-no-files-found: error

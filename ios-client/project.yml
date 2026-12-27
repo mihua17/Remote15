@@ -2,6 +2,16 @@
 name: Remote15
 options:
   bundleIdPrefix: com.dandan
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    DEVELOPMENT_TEAM: ""
 targets:
   Remote15:
     type: application
@@ -11,7 +21,12 @@ targets:
     info:
       path: Remote15/Info.plist
       properties:
-        UILaunchStoryboardName: ""
+        CFBundleDisplayName: Remote15
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         NSLocalNetworkUsageDescription: "连接小米 15 进行远程控制"
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true

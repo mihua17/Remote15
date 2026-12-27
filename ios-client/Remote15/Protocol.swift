@@ -1,14 +1,140 @@
 import Foundation
+import CryptoKit
 
-/// 与 protocol/PROTOCOL.md 一一对应，改协议先改文档再改这里和安卓端。
+/// Remote15 protocol v1 definitions and framing helpers.
+/// Matches protocol/PROTOCOL.md and android-server/daemon/src/.../Protocol.java exactly.
 enum RemoteProtocol {
-    static let port: UInt16 = 28183
+    static let defaultPort: UInt16 = 28183
     static let version: UInt8 = 1
-    static let magic: [UInt8] = [0x52, 0x31] // 'R1'
+    static let magic: [UInt8] = [0x52, 0x31] // 'R', '1'
+    static let maxPayloadBytes: Int = 16 * 1024 * 1024
+
     enum Msg: UInt8 {
-        case hello = 0x01, auth = 0x02, authResult = 0x03, deviceInfo = 0x04
-        case videoConfig = 0x10, videoFrame = 0x11
-        case touch = 0x20, key = 0x21, text = 0x22, clipboard = 0x23
-        case ping = 0x30, pong = 0x31, requestKeyframe = 0x32, setQuality = 0x33, stats = 0x3F
+        case hello = 0x01
+        case auth = 0x02
+        case authResult = 0x03
+        case deviceInfo = 0x04
+
+        case videoConfig = 0x10
+        case videoFrame = 0x11
+
+        case touch = 0x20
+        case key = 0x21
+        case text = 0x22
+        case clipboard = 0x23
+
+        case ping = 0x30
+        case pong = 0x31
+        case requestKeyframe = 0x32
+        case setQuality = 0x33
+        case stats = 0x3F
+    }
+
+    enum TouchAction: UInt8 {
+        case down = 0
+        case move = 1
+        case up = 2
+        case cancel = 3
+    }
+
+    enum KeyAction: UInt8 {
+        case down = 0
+        case up = 1
+    }
+
+    enum AndroidKeyCode {
+        static let home: Int32 = 3
+        static let back: Int32 = 4
+        static let appSwitch: Int32 = 187
+    }
+
+    struct DeviceInfo: Codable, Equatable {
+        let model: String
+        let width: Int
+        let height: Int
+        let rotation: Int
+        let locked: Bool
+    }
+
+    struct VideoConfig: Codable, Equatable {
+        let codec: String
+        let width: Int
+        let height: Int
+        let sps: String
+        let pps: String
+    }
+
+    struct VideoFrame {
+        let ptsUs: Int64
+        let keyFrame: Bool
+        let annexB: Data
+    }
+
+    static func encodeFrame(type: Msg, payload: Data = Data()) -> Data {
+        var data = Data(capacity: 8 + payload.count)
+        data.append(magic[0])
+        data.append(magic[1])
+        data.append(version)
+        data.append(type.rawValue)
+        var lengthBE = UInt32(payload.count).bigEndian
+        withUnsafeBytes(of: &lengthBE) { data.append(contentsOf: $0) }
+        if !payload.isEmpty {
+            data.append(payload)
+        }
+        return data
+    }
+
+    static func encodeTouch(action: TouchAction, pointerId: UInt8, x: Float, y: Float) -> Data {
+        var payload = Data(capacity: 10)
+        payload.append(action.rawValue)
+        payload.append(pointerId)
+        var xBE = x.bitPattern.bigEndian
+        var yBE = y.bitPattern.bigEndian
+        withUnsafeBytes(of: &xBE) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: &yBE) { payload.append(contentsOf: $0) }
+        return encodeFrame(type: .touch, payload: payload)
+    }
+
+    static func encodeKey(keyCode: Int32, action: KeyAction) -> Data {
+        var payload = Data(capacity: 5)
+        var codeBE = keyCode.bigEndian
+        withUnsafeBytes(of: &codeBE) { payload.append(contentsOf: $0) }
+        payload.append(action.rawValue)
+        return encodeFrame(type: .key, payload: payload)
+    }
+
+    static func encodePing(seq: UInt32) -> Data {
+        var payload = Data(capacity: 4)
+        var seqBE = seq.bigEndian
+        withUnsafeBytes(of: &seqBE) { payload.append(contentsOf: $0) }
+        return encodeFrame(type: .ping, payload: payload)
+    }
+
+    static func authResponse(token: Data, challenge: Data) -> Data {
+        let key = SymmetricKey(data: token)
+        return Data(HMAC<SHA256>.authenticationCode(for: challenge, using: key))
+    }
+
+    static func parseVideoFrame(_ payload: Data) -> VideoFrame? {
+        guard payload.count >= 9 else { return nil }
+        let base = payload.startIndex
+        var ptsRaw: UInt64 = 0
+        for i in 0..<8 {
+            ptsRaw = (ptsRaw << 8) | UInt64(payload[base + i])
+        }
+        let ptsUs = Int64(bitPattern: ptsRaw)
+        let flags = payload[base + 8]
+        let keyFrame = (flags & 1) != 0
+        let annexB = Data(payload[(base + 9)..<payload.endIndex])
+        return VideoFrame(ptsUs: ptsUs, keyFrame: keyFrame, annexB: annexB)
+    }
+
+    static func parseUInt32BE(_ payload: Data) -> UInt32? {
+        guard payload.count >= 4 else { return nil }
+        let base = payload.startIndex
+        return (UInt32(payload[base]) << 24)
+            | (UInt32(payload[base + 1]) << 16)
+            | (UInt32(payload[base + 2]) << 8)
+            | UInt32(payload[base + 3])
     }
 }

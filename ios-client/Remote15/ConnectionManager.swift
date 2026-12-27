@@ -2,20 +2,461 @@ import Foundation
 import Network
 import CryptoKit
 
-/// TCP 连接 + 握手 + 帧解析（骨架）。
-/// TODO(Phase1): NWConnection 收发、hello/auth HMAC、video-config 建解码会话、
-/// video-frame 送 VideoDecoder、2s ping、断线指数退避重连。
+/// Manages TCP NWConnection lifecycle, protocol v1 framing, HMAC-SHA256 handshake,
+/// 2s ping/pong heartbeat with 6s timeout, exponential backoff reconnect, and control sending.
 final class ConnectionManager: ObservableObject {
-    @Published var connected = false
-    @Published var deviceInfo: String = ""
+    enum ConnectionState: Equatable {
+        case disconnected
+        case connecting
+        case authenticating
+        case connected
+        case reconnecting(attempt: Int, delaySeconds: Int)
+        case failed(String)
 
-    func connect(host: String, token: String) {
-        // 占位：真实实现按 PROTOCOL.md 帧格式走
-        _ = (host, token)
+        var isActiveSession: Bool {
+            switch self {
+            case .disconnected:
+                return false
+            case .connecting, .authenticating, .connected, .reconnecting, .failed:
+                return true
+            }
+        }
+
+        var statusText: String {
+            switch self {
+            case .disconnected:
+                return "未连接"
+            case .connecting:
+                return "正在连接..."
+            case .authenticating:
+                return "正在鉴权..."
+            case .connected:
+                return "已连接"
+            case .reconnecting(let attempt, let delay):
+                return "连接中断，\(delay)s 后重连（第 \(attempt) 次）"
+            case .failed(let message):
+                return message
+            }
+        }
     }
 
-    static func authResponse(token: Data, challenge: Data) -> Data {
-        let key = SymmetricKey(data: token)
-        return Data(HMAC<SHA256>.authenticationCode(for: challenge, using: key))
+    @Published private(set) var state: ConnectionState = .disconnected
+    @Published private(set) var deviceInfo: RemoteProtocol.DeviceInfo?
+    @Published private(set) var videoConfig: RemoteProtocol.VideoConfig?
+    @Published private(set) var pingRttMs: Int?
+    @Published private(set) var lastError: String?
+
+    let videoDecoder = VideoDecoder()
+
+    private let netQueue = DispatchQueue(label: "com.dandan.remote15.network", qos: .userInteractive)
+    private var connection: NWConnection?
+    private var generation: UInt64 = 0
+    private var receiveBuffer = Data()
+
+    private var activeHost: String = ""
+    private var activePort: UInt16 = RemoteProtocol.defaultPort
+    private var activeToken: Data = Data()
+    private var manualDisconnect = true
+    private var authenticated = false
+
+    private var reconnectAttempt = 0
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var pingTimer: DispatchSourceTimer?
+    private var pingSeq: UInt32 = 0
+    private var pendingPings: [UInt32: Date] = [:]
+    private var lastPongDate = Date()
+
+    init() {
+        videoDecoder.onRequestKeyframe = { [weak self] in
+            self?.requestKeyframe()
+        }
+    }
+
+    func connect(host: String, port: UInt16, token: String) {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty else {
+            updateUI {
+                self.lastError = "请输入小米 15 的 IP 地址"
+                self.state = .failed("请输入小米 15 的 IP 地址")
+            }
+            return
+        }
+        guard !trimmedToken.isEmpty else {
+            updateUI {
+                self.lastError = "请输入配对 token"
+                self.state = .failed("请输入配对 token")
+            }
+            return
+        }
+
+        netQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.cancelActiveConnectionLocked()
+            self.activeHost = trimmedHost
+            self.activePort = port
+            self.activeToken = Data(trimmedToken.utf8)
+            self.manualDisconnect = false
+            self.reconnectAttempt = 0
+            self.videoDecoder.reset(removeImage: true)
+            self.updateUI {
+                self.lastError = nil
+                self.pingRttMs = nil
+                self.deviceInfo = nil
+                self.videoConfig = nil
+            }
+            self.startConnectionLocked()
+        }
+    }
+
+    func retryNow() {
+        netQueue.async { [weak self] in
+            guard let self = self, !self.activeHost.isEmpty, !self.activeToken.isEmpty else { return }
+            self.manualDisconnect = false
+            self.reconnectAttempt = 0
+            self.cancelActiveConnectionLocked()
+            self.startConnectionLocked()
+        }
+    }
+
+    func disconnect() {
+        netQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.manualDisconnect = true
+            self.cancelActiveConnectionLocked()
+            self.videoDecoder.reset(removeImage: true)
+            self.updateUI {
+                self.state = .disconnected
+                self.pingRttMs = nil
+            }
+        }
+    }
+
+    func sendTouch(action: RemoteProtocol.TouchAction, pointerId: UInt8, x: Float, y: Float) {
+        let frame = RemoteProtocol.encodeTouch(action: action, pointerId: pointerId, x: x, y: y)
+        sendRaw(frame)
+    }
+
+    func sendKeyPress(keyCode: Int32) {
+        let down = RemoteProtocol.encodeKey(keyCode: keyCode, action: .down)
+        let up = RemoteProtocol.encodeKey(keyCode: keyCode, action: .up)
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated, let conn = self.connection else { return }
+            conn.send(content: down, completion: .contentProcessed { _ in })
+            self.netQueue.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+                guard let self = self, self.authenticated, let conn2 = self.connection else { return }
+                conn2.send(content: up, completion: .contentProcessed { _ in })
+            }
+        }
+    }
+
+    func requestKeyframe() {
+        let frame = RemoteProtocol.encodeFrame(type: .requestKeyframe)
+        sendRaw(frame)
+    }
+
+    private func sendRaw(_ data: Data) {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated, let conn = self.connection else { return }
+            conn.send(content: data, completion: .contentProcessed { _ in })
+        }
+    }
+
+    private func cancelActiveConnectionLocked() {
+        generation &+= 1
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        stopPingTimerLocked()
+        authenticated = false
+        receiveBuffer.removeAll(keepingCapacity: false)
+        connection?.stateUpdateHandler = nil
+        connection?.cancel()
+        connection = nil
+    }
+
+    private func startConnectionLocked() {
+        guard let nwPort = NWEndpoint.Port(rawValue: activePort) else {
+            failNonRetryableLocked("无效端口：\(activePort)")
+            return
+        }
+
+        generation &+= 1
+        let gen = generation
+        authenticated = false
+        receiveBuffer.removeAll(keepingCapacity: true)
+
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        tcpOptions.connectionTimeout = 8
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
+
+        let nwHost = NWEndpoint.Host(activeHost)
+        let conn = NWConnection(host: nwHost, port: nwPort, using: params)
+        connection = conn
+
+        updateUI {
+            self.state = .connecting
+        }
+
+        conn.stateUpdateHandler = { [weak self] newState in
+            guard let self = self, self.generation == gen else { return }
+            switch newState {
+            case .ready:
+                self.updateUI {
+                    self.state = .authenticating
+                }
+                self.receiveNextChunkLocked(conn: conn, gen: gen)
+            case .waiting(let error):
+                self.handleDisconnectLocked(
+                    reason: "无法连接到 \(self.activeHost):\(self.activePort)（\(error.localizedDescription)）",
+                    gen: gen
+                )
+            case .failed(let error):
+                self.handleDisconnectLocked(
+                    reason: "连接失败（\(error.localizedDescription)）",
+                    gen: gen
+                )
+            case .cancelled:
+                break
+            default:
+                break
+            }
+        }
+
+        conn.start(queue: netQueue)
+    }
+
+    private func receiveNextChunkLocked(conn: NWConnection, gen: UInt64) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self = self, self.generation == gen else { return }
+
+            if let data = data, !data.isEmpty {
+                self.receiveBuffer.append(data)
+                if !self.drainFramesLocked(conn: conn, gen: gen) {
+                    return
+                }
+            }
+
+            if let error = error {
+                self.handleDisconnectLocked(reason: "网络中断（\(error.localizedDescription)）", gen: gen)
+                return
+            }
+
+            if isComplete {
+                self.handleDisconnectLocked(reason: "服务端已断开连接", gen: gen)
+                return
+            }
+
+            self.receiveNextChunkLocked(conn: conn, gen: gen)
+        }
+    }
+
+    private func drainFramesLocked(conn: NWConnection, gen: UInt64) -> Bool {
+        while receiveBuffer.count >= 8 {
+            let base = receiveBuffer.startIndex
+            let m0 = receiveBuffer[base]
+            let m1 = receiveBuffer[base + 1]
+            let ver = receiveBuffer[base + 2]
+            let rawType = receiveBuffer[base + 3]
+
+            if m0 != RemoteProtocol.magic[0] || m1 != RemoteProtocol.magic[1] {
+                handleDisconnectLocked(reason: "协议帧头校验失败", gen: gen)
+                return false
+            }
+            if ver != RemoteProtocol.version {
+                failNonRetryableLocked("协议版本不兼容（收到 v\(ver)，仅支持 v\(RemoteProtocol.version)）")
+                return false
+            }
+
+            let length = Int(
+                (UInt32(receiveBuffer[base + 4]) << 24)
+                    | (UInt32(receiveBuffer[base + 5]) << 16)
+                    | (UInt32(receiveBuffer[base + 6]) << 8)
+                    | UInt32(receiveBuffer[base + 7])
+            )
+            if length < 0 || length > RemoteProtocol.maxPayloadBytes {
+                handleDisconnectLocked(reason: "收到异常帧长度：\(length)", gen: gen)
+                return false
+            }
+            guard receiveBuffer.count >= 8 + length else {
+                break
+            }
+
+            let payload = Data(receiveBuffer[(base + 8)..<(base + 8 + length)])
+            let remaining = receiveBuffer.count - (8 + length)
+            if remaining == 0 {
+                receiveBuffer.removeAll(keepingCapacity: true)
+            } else {
+                receiveBuffer = Data(receiveBuffer[(base + 8 + length)..<receiveBuffer.endIndex])
+            }
+
+            if !handleFrameLocked(rawType: rawType, payload: payload, conn: conn, gen: gen) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func handleFrameLocked(rawType: UInt8, payload: Data, conn: NWConnection, gen: UInt64) -> Bool {
+        guard let msgType = RemoteProtocol.Msg(rawValue: rawType) else {
+            // Protocol rule: ignore unknown message types for forward compatibility
+            return true
+        }
+
+        switch msgType {
+        case .hello:
+            guard payload.count == 32 else {
+                handleDisconnectLocked(reason: "握手 challenge 长度异常", gen: gen)
+                return false
+            }
+            let digest = RemoteProtocol.authResponse(token: activeToken, challenge: payload)
+            let authFrame = RemoteProtocol.encodeFrame(type: .auth, payload: digest)
+            conn.send(content: authFrame, completion: .contentProcessed { _ in })
+
+        case .authResult:
+            guard payload.count == 1 else {
+                handleDisconnectLocked(reason: "鉴权响应格式异常", gen: gen)
+                return false
+            }
+            if payload[payload.startIndex] == 1 {
+                authenticated = true
+                reconnectAttempt = 0
+                lastPongDate = Date()
+                startPingTimerLocked(conn: conn, gen: gen)
+                let reqKf = RemoteProtocol.encodeFrame(type: .requestKeyframe)
+                conn.send(content: reqKf, completion: .contentProcessed { _ in })
+                updateUI {
+                    self.lastError = nil
+                    self.state = .connected
+                }
+            } else {
+                failNonRetryableLocked("鉴权失败：配对 token 不正确")
+                return false
+            }
+
+        case .deviceInfo:
+            if let info = try? JSONDecoder().decode(RemoteProtocol.DeviceInfo.self, from: payload) {
+                updateUI {
+                    self.deviceInfo = info
+                }
+            }
+
+        case .videoConfig:
+            if let cfg = try? JSONDecoder().decode(RemoteProtocol.VideoConfig.self, from: payload),
+               let sps = Data(base64Encoded: cfg.sps),
+               let pps = Data(base64Encoded: cfg.pps) {
+                videoDecoder.configure(sps: sps, pps: pps)
+                updateUI {
+                    self.videoConfig = cfg
+                }
+            }
+
+        case .videoFrame:
+            if let vf = RemoteProtocol.parseVideoFrame(payload) {
+                videoDecoder.decode(annexB: vf.annexB, ptsUs: vf.ptsUs, keyFrame: vf.keyFrame)
+            }
+
+        case .ping:
+            let pong = RemoteProtocol.encodeFrame(type: .pong, payload: payload)
+            conn.send(content: pong, completion: .contentProcessed { _ in })
+
+        case .pong:
+            lastPongDate = Date()
+            if let seq = RemoteProtocol.parseUInt32BE(payload), let sentAt = pendingPings.removeValue(forKey: seq) {
+                let rtt = max(0, Int((Date().timeIntervalSince(sentAt) * 1000.0).rounded()))
+                updateUI {
+                    self.pingRttMs = rtt
+                }
+            }
+
+        case .auth, .touch, .key, .text, .clipboard, .requestKeyframe, .setQuality, .stats:
+            break
+        }
+
+        return true
+    }
+
+    private func startPingTimerLocked(conn: NWConnection, gen: UInt64) {
+        stopPingTimerLocked()
+        pingSeq = 0
+        pendingPings.removeAll()
+        lastPongDate = Date()
+
+        let timer = DispatchSource.makeTimerSource(queue: netQueue)
+        timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
+        timer.setEventHandler { [weak self] in
+            guard let self = self, self.generation == gen, self.authenticated else { return }
+            if Date().timeIntervalSince(self.lastPongDate) > 6.0 {
+                self.handleDisconnectLocked(reason: "心跳超时（6s 无 pong）", gen: gen)
+                return
+            }
+            self.pingSeq &+= 1
+            let seq = self.pingSeq
+            self.pendingPings[seq] = Date()
+            if self.pendingPings.count > 16 {
+                self.pendingPings.removeAll()
+                self.pendingPings[seq] = Date()
+            }
+            let frame = RemoteProtocol.encodePing(seq: seq)
+            conn.send(content: frame, completion: .contentProcessed { _ in })
+        }
+        pingTimer = timer
+        timer.resume()
+    }
+
+    private func stopPingTimerLocked() {
+        pingTimer?.cancel()
+        pingTimer = nil
+        pendingPings.removeAll()
+    }
+
+    private func failNonRetryableLocked(_ message: String) {
+        cancelActiveConnectionLocked()
+        manualDisconnect = true
+        updateUI {
+            self.lastError = message
+            self.state = .failed(message)
+            self.pingRttMs = nil
+        }
+    }
+
+    private func handleDisconnectLocked(reason: String, gen: UInt64) {
+        guard generation == gen else { return }
+        cancelActiveConnectionLocked()
+        // Keep last rendered frame visible during reconnect (avoid black screen)
+        videoDecoder.reset(removeImage: false)
+
+        if manualDisconnect {
+            updateUI {
+                self.state = .disconnected
+                self.pingRttMs = nil
+            }
+            return
+        }
+
+        reconnectAttempt += 1
+        let delay = min(15, 1 << min(reconnectAttempt - 1, 4))
+        let attemptSnapshot = reconnectAttempt
+
+        updateUI {
+            self.lastError = reason
+            self.pingRttMs = nil
+            self.state = .reconnecting(attempt: attemptSnapshot, delaySeconds: delay)
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.manualDisconnect else { return }
+            self.startConnectionLocked()
+        }
+        reconnectWorkItem = work
+        netQueue.asyncAfter(deadline: .now() + .seconds(delay), execute: work)
+    }
+
+    private func updateUI(_ block: @escaping () -> Void) {
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.async(execute: block)
+        }
     }
 }
