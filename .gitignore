@@ -7,4 +7,5 @@ DerivedData/
 .DS_Store
 # 配对 token 绝不进仓库
 token.txt
+.local-token
 *.keystore

@@ -1,0 +1,122 @@
+package com.dandan.remote15.daemon;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
+/**
+ * Remote15 protocol v1 constants and frame I/O.
+ * Matches protocol/PROTOCOL.md exactly.
+ */
+public final class Protocol {
+    public static final int DEFAULT_PORT = 28183;
+    public static final byte VERSION = 1;
+    public static final byte MAGIC_0 = 0x52; // 'R'
+    public static final byte MAGIC_1 = 0x31; // '1'
+    public static final int MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
+
+    public static final byte MSG_HELLO = 0x01;
+    public static final byte MSG_AUTH = 0x02;
+    public static final byte MSG_AUTH_RESULT = 0x03;
+    public static final byte MSG_DEVICE_INFO = 0x04;
+
+    public static final byte MSG_VIDEO_CONFIG = 0x10;
+    public static final byte MSG_VIDEO_FRAME = 0x11;
+
+    public static final byte MSG_TOUCH = 0x20;
+    public static final byte MSG_KEY = 0x21;
+    public static final byte MSG_TEXT = 0x22;
+    public static final byte MSG_CLIPBOARD = 0x23;
+
+    public static final byte MSG_PING = 0x30;
+    public static final byte MSG_PONG = 0x31;
+    public static final byte MSG_REQUEST_KEYFRAME = 0x32;
+    public static final byte MSG_SET_QUALITY = 0x33;
+    public static final byte MSG_STATS = 0x3F;
+
+    public static final int TOUCH_DOWN = 0;
+    public static final int TOUCH_MOVE = 1;
+    public static final int TOUCH_UP = 2;
+    public static final int TOUCH_CANCEL = 3;
+
+    public static final int KEY_DOWN = 0;
+    public static final int KEY_UP = 1;
+
+    private Protocol() {}
+
+    public static final class Frame {
+        public final byte type;
+        public final byte[] payload;
+
+        public Frame(byte type, byte[] payload) {
+            this.type = type;
+            this.payload = payload;
+        }
+    }
+
+    public static void writeFrame(DataOutputStream out, byte type, byte[] payload) throws IOException {
+        byte[] header = new byte[8];
+        header[0] = MAGIC_0;
+        header[1] = MAGIC_1;
+        header[2] = VERSION;
+        header[3] = type;
+        int len = payload == null ? 0 : payload.length;
+        header[4] = (byte) ((len >>> 24) & 0xFF);
+        header[5] = (byte) ((len >>> 16) & 0xFF);
+        header[6] = (byte) ((len >>> 8) & 0xFF);
+        header[7] = (byte) (len & 0xFF);
+        out.write(header);
+        if (len > 0) {
+            out.write(payload);
+        }
+        out.flush();
+    }
+
+    public static void writeVideoFrame(DataOutputStream out, long ptsUs, boolean keyFrame, byte[] annexB) throws IOException {
+        int payloadLen = 9 + annexB.length;
+        ByteBuffer buf = ByteBuffer.allocate(8 + 9).order(ByteOrder.BIG_ENDIAN);
+        buf.put(MAGIC_0);
+        buf.put(MAGIC_1);
+        buf.put(VERSION);
+        buf.put(MSG_VIDEO_FRAME);
+        buf.putInt(payloadLen);
+        buf.putLong(ptsUs);
+        buf.put((byte) (keyFrame ? 1 : 0));
+        out.write(buf.array());
+        if (annexB.length > 0) {
+            out.write(annexB);
+        }
+        out.flush();
+    }
+
+    public static Frame readFrame(DataInputStream in) throws IOException {
+        byte[] header = new byte[8];
+        try {
+            in.readFully(header);
+        } catch (EOFException e) {
+            return null;
+        }
+        if (header[0] != MAGIC_0 || header[1] != MAGIC_1) {
+            throw new IOException(String.format("Invalid magic: 0x%02x 0x%02x", header[0], header[1]));
+        }
+        if (header[2] != VERSION) {
+            throw new IOException("Unsupported protocol version: " + (header[2] & 0xFF));
+        }
+        byte type = header[3];
+        int len = ((header[4] & 0xFF) << 24)
+                | ((header[5] & 0xFF) << 16)
+                | ((header[6] & 0xFF) << 8)
+                | (header[7] & 0xFF);
+        if (len < 0 || len > MAX_PAYLOAD_BYTES) {
+            throw new IOException("Invalid payload length: " + len);
+        }
+        byte[] payload = new byte[len];
+        if (len > 0) {
+            in.readFully(payload);
+        }
+        return new Frame(type, payload);
+    }
+}
