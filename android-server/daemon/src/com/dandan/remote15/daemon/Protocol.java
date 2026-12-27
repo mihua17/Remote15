@@ -35,6 +35,8 @@ public final class Protocol {
     public static final byte MSG_PONG = 0x31;
     public static final byte MSG_REQUEST_KEYFRAME = 0x32;
     public static final byte MSG_SET_QUALITY = 0x33;
+    public static final byte MSG_SET_SCREEN_OFF = 0x34;
+    public static final byte MSG_SCREEN_OFF_STATE = 0x35;
     public static final byte MSG_STATS = 0x3F;
 
     public static final int TOUCH_DOWN = 0;

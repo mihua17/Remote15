@@ -2,6 +2,8 @@ package com.dandan.remote15.daemon;
 
 import android.os.Looper;
 
+import org.json.JSONObject;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
@@ -24,14 +26,18 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Remote15 Phase 1 (M1) app_process daemon.
+ * Remote15 (月遥) Android app_process daemon.
  * Usage:
  *   app_process -Djava.class.path=<jar> / com.dandan.remote15.daemon.Remote15Daemon <tokenFile> [port]
  */
 public final class Remote15Daemon {
-    private static final int TARGET_SHORT_SIDE = 720;
+    private static final int DEFAULT_SHORT_SIDE = 720;
     private static final int DEFAULT_FPS = 60;
     private static final int DEFAULT_BITRATE_BPS = 6_000_000;
+    private static final int MIN_FPS = 15;
+    private static final int MAX_FPS = 60;
+    private static final int MIN_BITRATE_BPS = 500_000;
+    private static final int MAX_BITRATE_BPS = 20_000_000;
     private static final int AUTH_TIMEOUT_MS = 10_000;
     private static final int SESSION_READ_TIMEOUT_MS = 30_000;
 
@@ -39,6 +45,7 @@ public final class Remote15Daemon {
     private final int port;
     private final DeviceState deviceState;
     private final InputInjector inputInjector;
+    private final PseudoScreenOff pseudoScreenOff;
     private final AtomicBoolean clientActive = new AtomicBoolean(false);
     private final SecureRandom random = new SecureRandom();
 
@@ -47,6 +54,8 @@ public final class Remote15Daemon {
         this.port = port;
         this.deviceState = new DeviceState();
         this.inputInjector = new InputInjector(deviceState);
+        this.pseudoScreenOff = new PseudoScreenOff();
+        Runtime.getRuntime().addShutdownHook(new Thread(pseudoScreenOff::restoreIfNeeded, "remote15-shutdown"));
     }
 
     public static synchronized void log(String msg) {
@@ -147,16 +156,31 @@ public final class Remote15Daemon {
         }
     }
 
+    private static int defaultBitrateForWidth(int targetShortSide) {
+        if (targetShortSide >= 1000) {
+            return 14_000_000;
+        } else if (targetShortSide >= 640) {
+            return 6_000_000;
+        } else {
+            return 2_500_000;
+        }
+    }
+
+    private static int clamp(int val, int min, int max) {
+        return Math.max(min, Math.min(max, val));
+    }
+
     private void handleClient(Socket socket, String peer) {
         log("Client connected: " + peer);
-        ScreenEncoder encoder = null;
         final Object writeLock = new Object();
+        final Object encoderLock = new Object();
+        final ScreenEncoder[] encoderRef = new ScreenEncoder[1];
         try {
             socket.setTcpNoDelay(true);
             socket.setSoTimeout(AUTH_TIMEOUT_MS);
 
             DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
-            DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream(), 65536));
+            DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream(), 131072));
 
             // 1. Hello challenge
             byte[] challenge = new byte[32];
@@ -190,9 +214,7 @@ public final class Remote15Daemon {
             log("Sent device-info: " + info.model + " " + info.width + "x" + info.height
                     + " rot=" + info.rotation + " locked=" + info.locked);
 
-            // 4. Start screen capture + H.264 encoder
-            int[] encSize = DeviceState.computeEncodeSize(info.width, info.height, TARGET_SHORT_SIDE);
-            encoder = new ScreenEncoder(encSize[0], encSize[1], DEFAULT_FPS, DEFAULT_BITRATE_BPS, new ScreenEncoder.Listener() {
+            final ScreenEncoder.Listener encoderListener = new ScreenEncoder.Listener() {
                 @Override
                 public void onVideoConfig(byte[] jsonPayload) throws Exception {
                     synchronized (writeLock) {
@@ -211,8 +233,15 @@ public final class Remote15Daemon {
                 public void onEncoderError(Throwable t) {
                     try { socket.close(); } catch (IOException ignored) {}
                 }
-            });
-            encoder.start();
+            };
+
+            // 4. Start initial screen capture + H.264 encoder (default 720p; client may switch via set-quality)
+            int[] initSize = DeviceState.computeEncodeSize(info.width, info.height, DEFAULT_SHORT_SIDE);
+            synchronized (encoderLock) {
+                ScreenEncoder enc = new ScreenEncoder(initSize[0], initSize[1], DEFAULT_FPS, DEFAULT_BITRATE_BPS, encoderListener);
+                enc.start();
+                encoderRef[0] = enc;
+            }
 
             // 5. Control / heartbeat loop
             while (!socket.isClosed()) {
@@ -236,12 +265,21 @@ public final class Remote15Daemon {
                     case Protocol.MSG_PONG:
                         break;
                     case Protocol.MSG_REQUEST_KEYFRAME:
-                        encoder.requestKeyFrame();
+                        synchronized (encoderLock) {
+                            if (encoderRef[0] != null) {
+                                encoderRef[0].requestKeyFrame();
+                            }
+                        }
+                        break;
+                    case Protocol.MSG_SET_QUALITY:
+                        handleSetQuality(frame.payload, encoderLock, encoderRef, encoderListener);
+                        break;
+                    case Protocol.MSG_SET_SCREEN_OFF:
+                        handleSetScreenOff(frame.payload, writeLock, out);
                         break;
                     case Protocol.MSG_TEXT:
                     case Protocol.MSG_CLIPBOARD:
-                    case Protocol.MSG_SET_QUALITY:
-                        log("Received unimplemented M1 message type=0x"
+                        log("Received unimplemented message type=0x"
                                 + Integer.toHexString(frame.type & 0xFF) + " (ignored)");
                         break;
                     default:
@@ -252,13 +290,75 @@ public final class Remote15Daemon {
         } catch (Throwable t) {
             log("Session ended for " + peer + ": " + t.getClass().getSimpleName() + ": " + t.getMessage());
         } finally {
-            if (encoder != null) {
-                encoder.stop();
+            synchronized (encoderLock) {
+                if (encoderRef[0] != null) {
+                    encoderRef[0].stop();
+                    encoderRef[0] = null;
+                }
             }
             inputInjector.cancelAllTouches();
+            pseudoScreenOff.restoreIfNeeded();
             try { socket.close(); } catch (IOException ignored) {}
             clientActive.set(false);
             log("Client cleaned up: " + peer);
+        }
+    }
+
+    private void handleSetQuality(
+            byte[] payload,
+            Object encoderLock,
+            ScreenEncoder[] encoderRef,
+            ScreenEncoder.Listener listener
+    ) {
+        try {
+            JSONObject obj = new JSONObject(new String(payload, StandardCharsets.UTF_8));
+            DeviceState.DisplayInfoSnapshot snap = deviceState.query();
+            int nativeShort = Math.min(snap.width, snap.height);
+
+            int reqWidth = obj.optInt("width", DEFAULT_SHORT_SIDE);
+            int targetShort = (reqWidth <= 0) ? nativeShort : clamp(reqWidth, 240, nativeShort);
+            int reqFps = clamp(obj.optInt("fps", DEFAULT_FPS), MIN_FPS, MAX_FPS);
+            int reqBitrate = clamp(obj.optInt("bitrateBps", defaultBitrateForWidth(targetShort)), MIN_BITRATE_BPS, MAX_BITRATE_BPS);
+            String preset = obj.optString("preset", "");
+
+            int[] encSize = DeviceState.computeEncodeSize(snap.width, snap.height, targetShort);
+            synchronized (encoderLock) {
+                ScreenEncoder cur = encoderRef[0];
+                if (cur != null
+                        && cur.getWidth() == encSize[0]
+                        && cur.getHeight() == encSize[1]
+                        && cur.getFps() == reqFps
+                        && cur.getBitrateBps() == reqBitrate) {
+                    log("set-quality matches current encoder (" + encSize[0] + "x" + encSize[1]
+                            + " @" + reqFps + "fps " + (reqBitrate / 1_000_000.0) + "Mbps) — requesting keyframe");
+                    cur.requestKeyFrame();
+                    return;
+                }
+                log("Switching quality" + (preset.isEmpty() ? "" : " [" + preset + "]") + ": "
+                        + encSize[0] + "x" + encSize[1] + " @" + reqFps + "fps "
+                        + (reqBitrate / 1_000_000.0) + "Mbps");
+                if (cur != null) {
+                    cur.stop();
+                    encoderRef[0] = null;
+                }
+                ScreenEncoder next = new ScreenEncoder(encSize[0], encSize[1], reqFps, reqBitrate, listener);
+                next.start();
+                encoderRef[0] = next;
+            }
+        } catch (Throwable t) {
+            log("ERROR: set-quality failed: " + t);
+        }
+    }
+
+    private void handleSetScreenOff(byte[] payload, Object writeLock, DataOutputStream out) {
+        boolean wantOff = payload != null && payload.length >= 1 && payload[0] != 0;
+        PseudoScreenOff.StateResult res = pseudoScreenOff.setScreenOff(wantOff);
+        try {
+            synchronized (writeLock) {
+                Protocol.writeFrame(out, Protocol.MSG_SCREEN_OFF_STATE, res.toJsonBytes());
+            }
+        } catch (IOException e) {
+            log("WARN: failed to send screen-off-state: " + e.getMessage());
         }
     }
 

@@ -19,8 +19,24 @@ magic(2B, 0x52 0x31 'R1') + version(1B, =1) + type(1B) + length(4B, 大端, payl
 | 0x30 | ping | 双向 | seq(4B 大端) |
 | 0x31 | pong | 双向 | seq(4B 大端) |
 | 0x32 | request-keyframe | C→S | 空 |
-| 0x33 | set-quality | C→S | JSON: width,fps,bitrateBps |
+| 0x33 | set-quality | C→S | JSON: `width`（短边目标像素，`0` 表示设备原画宽）, `fps`, `bitrateBps`, 可选 `preset`（`"native"`/`"720p"`/`"480p"`） |
+| 0x34 | set-screen-off | C→S | 1B: `0`=恢复亮屏/原亮度, `1`=开启伪熄屏 |
+| 0x35 | screen-off-state | S→C | JSON: `off`(bool), `method`(`"sysfs"`/`"power-mode"`/`"framework-brightness"`/`"none"`), `ok`(bool), 可选 `detail`(string) |
 | 0x3F | stats | S→C | JSON: fps,bitrateBps,encodeMs（1s 一次，可选） |
+
+## 推荐画质档位（`0x33 set-quality`）
+- **原画 (`native`)**：`width=1200`（或 `0` 取设备原生短边，小米 15 为 `1200×2670`），`fps=60`，`bitrateBps=14000000`（14 Mbps，建议范围 12–16 Mbps）
+- **720p (`720p`)**：`width=720`（小米 15 为 `720×1602`），`fps=60`，`bitrateBps=6000000`（6 Mbps）
+- **480p (`480p`)**：`width=480`（小米 15 为 `480×1068`），`fps=60`，`bitrateBps=2500000`（2.5 Mbps）
+
+收到 `0x33 set-quality` 后，服务端按新参数重建编码器与虚拟显示，重新下发 `0x10 video-config`（新宽高与 Base64 SPS/PPS）及新关键帧；客户端收到新 `video-config` 后自动 flush 并重建解码会话。
+
+## 伪熄屏规则（`0x34` / `0x35`）
+- 服务端按可用权限降级选择实现：
+  1. `sysfs`（root 身份）：读写 `/sys/class/backlight/*/brightness` 置 `0` 并记录原值以便恢复；
+  2. `power-mode`（shell/root 均可尝试）：通过 `DisplayControl` + `SurfaceControl.setDisplayPowerMode(token, 0/2)` 开关物理屏供电；
+  3. `framework-brightness`（兜底）：记录并恢复 `cmd display get-brightness` / `set-brightness 0`。
+- 安全兜底：客户端断开连接或守护进程退出时，若当前处于伪熄屏状态，服务端自动恢复屏幕亮度/供电，避免手机黑屏失联。
 
 ## 规则
 - 握手顺序：hello → auth → auth-result → device-info → video-config → video-frame…

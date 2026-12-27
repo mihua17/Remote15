@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Remote15 Phase 1 (M1) test client (Python stdlib only).
+"""Remote15 protocol v1 test client (Python stdlib only).
 
-Connects to the Remote15 Android daemon over TCP, completes protocol v1
-HMAC-SHA256 handshake, receives device-info, video-config, and H.264 Annex-B
-video frames, checks ping/pong, and optionally injects tap/swipe/key events.
+Supports HMAC-SHA256 handshake, device-info, video-config, H.264 Annex-B streaming
+stats, ping/pong RTT, tap/swipe/key injection, live quality switching (0x33),
+and brief pseudo screen-off verification with guaranteed restore (0x34/0x35).
 """
 
 import argparse
@@ -31,12 +31,21 @@ MSG_KEY = 0x21
 MSG_PING = 0x30
 MSG_PONG = 0x31
 MSG_REQUEST_KEYFRAME = 0x32
+MSG_SET_QUALITY = 0x33
+MSG_SET_SCREEN_OFF = 0x34
+MSG_SCREEN_OFF_STATE = 0x35
 
 TOUCH_DOWN = 0
 TOUCH_MOVE = 1
 TOUCH_UP = 2
 KEY_DOWN = 0
 KEY_UP = 1
+
+QUALITY_PRESETS = {
+    "native": {"width": 1200, "fps": 60, "bitrateBps": 14_000_000, "preset": "native"},
+    "720p": {"width": 720, "fps": 60, "bitrateBps": 6_000_000, "preset": "720p"},
+    "480p": {"width": 480, "fps": 60, "bitrateBps": 2_500_000, "preset": "480p"},
+}
 
 
 def send_frame(sock: socket.socket, msg_type: int, payload: bytes = b"") -> None:
@@ -93,6 +102,15 @@ def send_key(sock: socket.socket, keycode: int) -> None:
     send_frame(sock, MSG_KEY, struct.pack(">IB", int(keycode), KEY_UP))
 
 
+def send_quality(sock: socket.socket, preset_name: str) -> None:
+    payload = json.dumps(QUALITY_PRESETS[preset_name]).encode("utf-8")
+    send_frame(sock, MSG_SET_QUALITY, payload)
+
+
+def send_screen_off(sock: socket.socket, off: bool) -> None:
+    send_frame(sock, MSG_SET_SCREEN_OFF, bytes([1 if off else 0]))
+
+
 def has_annexb_start_code(data: bytes) -> bool:
     return data.startswith(b"\x00\x00\x00\x01") or data.startswith(b"\x00\x00\x01")
 
@@ -114,8 +132,32 @@ def main() -> int:
     parser.add_argument("--tap", nargs=2, type=float, metavar=("X", "Y"), help="Inject tap at (X, Y) after 1s")
     parser.add_argument("--swipe", nargs=4, type=float, metavar=("X1", "Y1", "X2", "Y2"), help="Inject swipe after 1s")
     parser.add_argument("--key", type=int, metavar="CODE", help="Inject Android KeyEvent code after 1s")
-    parser.add_argument("--request-keyframe", action="store_true", help="Send request-keyframe at t=2.5s")
+    parser.add_argument("--request-keyframe", action="store_true", help="Send request-keyframe midway")
+    parser.add_argument(
+        "--quality-sequence",
+        help="Comma-separated quality presets to switch live (e.g. native,720p,480p); holds each tier for --tier-seconds",
+    )
+    parser.add_argument("--tier-seconds", type=float, default=4.0, help="Seconds per tier in --quality-sequence")
+    parser.add_argument(
+        "--pseudo-off-seconds",
+        type=float,
+        default=0.0,
+        help="Briefly enable pseudo screen-off for N seconds (<=8s), verify frames, then restore immediately",
+    )
     args = parser.parse_args()
+
+    if args.pseudo_off_seconds > 8.0:
+        print("ERROR: --pseudo-off-seconds capped at 8.0s for safety", file=sys.stderr)
+        return 2
+
+    quality_list: list[str] = []
+    if args.quality_sequence:
+        for item in args.quality_sequence.split(","):
+            name = item.strip().lower()
+            if name not in QUALITY_PRESETS:
+                print(f"ERROR: unknown quality preset {name!r} (valid: {list(QUALITY_PRESETS)})", file=sys.stderr)
+                return 2
+            quality_list.append(name)
 
     token = load_token(args.token_file)
 
@@ -143,8 +185,14 @@ def main() -> int:
             return 2
         print("Auth OK (HMAC-SHA256 verified)")
 
+        total_duration = args.seconds
+        if quality_list:
+            total_duration = max(total_duration, len(quality_list) * args.tier_seconds + 0.5)
+        if args.pseudo_off_seconds > 0:
+            total_duration = max(total_duration, args.pseudo_off_seconds + 3.0)
+
         start_t = time.monotonic()
-        end_t = start_t + args.seconds
+        end_t = start_t + total_duration
         next_ping_t = start_t + 0.2
         ping_seq = 0
         pending_pings: dict[int, float] = {}
@@ -153,101 +201,165 @@ def main() -> int:
         action_done = False
         kf_req_done = False
 
+        # Quality schedule
+        next_q_idx = 0
+        next_q_t = start_t + 0.3
+        tier_stats: list[dict] = []
+        current_tier: dict | None = None
+
+        # Pseudo-off schedule
+        pseudo_on_sent = False
+        pseudo_off_sent = False
+        pseudo_on_time = start_t + 1.0
+        pseudo_restore_time = pseudo_on_time + args.pseudo_off_seconds
+        pseudo_active = False
+        pseudo_off_frames = 0
+        pseudo_off_bytes = 0
+        pseudo_states: list[dict] = []
+
         device_info = None
         video_config = None
         frames = 0
         keyframes = 0
         annexb_ok = 0
         video_bytes = 0
-        first_frame_t = None
 
-        while True:
-            now = time.monotonic()
-            if now >= end_t:
-                break
+        try:
+            while True:
+                now = time.monotonic()
+                if now >= end_t:
+                    break
 
-            # Periodic ping every 2s (first ping at 0.2s)
-            if now >= next_ping_t:
-                ping_seq += 1
-                pending_pings[ping_seq] = now
-                send_frame(sock, MSG_PING, struct.pack(">I", ping_seq))
-                next_ping_t = now + 2.0
+                if now >= next_ping_t:
+                    ping_seq += 1
+                    pending_pings[ping_seq] = now
+                    send_frame(sock, MSG_PING, struct.pack(">I", ping_seq))
+                    next_ping_t = now + 2.0
 
-            # Optional keyframe request
-            if args.request_keyframe and not kf_req_done and (now - start_t) >= min(2.5, args.seconds * 0.5):
-                send_frame(sock, MSG_REQUEST_KEYFRAME, b"")
-                print(f"[t={now - start_t:.2f}s] Sent request-keyframe")
-                kf_req_done = True
+                if args.request_keyframe and not kf_req_done and (now - start_t) >= min(2.5, total_duration * 0.5):
+                    send_frame(sock, MSG_REQUEST_KEYFRAME, b"")
+                    print(f"[t={now - start_t:.2f}s] Sent request-keyframe")
+                    kf_req_done = True
 
-            # Optional input injection at t >= 1.0s
-            if not action_done and (now - start_t) >= 1.0:
-                if args.tap:
-                    x, y = args.tap
-                    print(f"[t={now - start_t:.2f}s] Sending tap ({x:.1f}, {y:.1f})")
-                    send_tap(sock, x, y)
-                if args.swipe:
-                    x1, y1, x2, y2 = args.swipe
-                    print(f"[t={now - start_t:.2f}s] Sending swipe ({x1:.1f}, {y1:.1f}) -> ({x2:.1f}, {y2:.1f})")
-                    send_swipe(sock, x1, y1, x2, y2)
-                if args.key is not None:
-                    print(f"[t={now - start_t:.2f}s] Sending key code={args.key}")
-                    send_key(sock, args.key)
-                action_done = True
+                if quality_list and next_q_idx < len(quality_list) and now >= next_q_t:
+                    preset_name = quality_list[next_q_idx]
+                    send_quality(sock, preset_name)
+                    print(f"[t={now - start_t:.2f}s] Sent set-quality preset={preset_name}")
+                    next_q_idx += 1
+                    next_q_t = now + args.tier_seconds
 
-            wait_s = min(0.05, max(0.005, end_t - time.monotonic()))
-            readable, _, _ = select.select([sock], [], [], wait_s)
-            if not readable:
-                continue
+                if args.pseudo_off_seconds > 0:
+                    if not pseudo_on_sent and now >= pseudo_on_time:
+                        send_screen_off(sock, True)
+                        print(f"[t={now - start_t:.2f}s] Sent set-screen-off ON")
+                        pseudo_on_sent = True
+                    if pseudo_on_sent and not pseudo_off_sent and now >= pseudo_restore_time:
+                        send_screen_off(sock, False)
+                        print(f"[t={now - start_t:.2f}s] Sent set-screen-off OFF (restore)")
+                        pseudo_off_sent = True
 
-            sock.settimeout(5.0)
-            msg_type, payload = read_frame(sock)
+                if not action_done and (now - start_t) >= 1.0:
+                    if args.tap:
+                        x, y = args.tap
+                        print(f"[t={now - start_t:.2f}s] Sending tap ({x:.1f}, {y:.1f})")
+                        send_tap(sock, x, y)
+                    if args.swipe:
+                        x1, y1, x2, y2 = args.swipe
+                        print(f"[t={now - start_t:.2f}s] Sending swipe ({x1:.1f}, {y1:.1f}) -> ({x2:.1f}, {y2:.1f})")
+                        send_swipe(sock, x1, y1, x2, y2)
+                    if args.key is not None:
+                        print(f"[t={now - start_t:.2f}s] Sending key code={args.key}")
+                        send_key(sock, args.key)
+                    action_done = True
 
-            if msg_type == MSG_DEVICE_INFO:
-                device_info = json.loads(payload.decode("utf-8"))
-                print(
-                    "device-info: "
-                    f"model={device_info.get('model')} "
-                    f"size={device_info.get('width')}x{device_info.get('height')} "
-                    f"rotation={device_info.get('rotation')} "
-                    f"locked={device_info.get('locked')}"
-                )
-            elif msg_type == MSG_VIDEO_CONFIG:
-                video_config = json.loads(payload.decode("utf-8"))
-                sps_raw = base64.b64decode(video_config.get("sps", ""))
-                pps_raw = base64.b64decode(video_config.get("pps", ""))
-                sps_nal = (sps_raw[0] & 0x1F) if sps_raw else -1
-                pps_nal = (pps_raw[0] & 0x1F) if pps_raw else -1
-                print(
-                    "video-config: "
-                    f"codec={video_config.get('codec')} "
-                    f"size={video_config.get('width')}x{video_config.get('height')} "
-                    f"sps={len(sps_raw)}B(nal={sps_nal}) "
-                    f"pps={len(pps_raw)}B(nal={pps_nal})"
-                )
-            elif msg_type == MSG_VIDEO_FRAME:
-                if len(payload) < 9:
-                    print(f"WARN: short video-frame payload ({len(payload)}B)", file=sys.stderr)
+                wait_s = min(0.05, max(0.005, end_t - time.monotonic()))
+                readable, _, _ = select.select([sock], [], [], wait_s)
+                if not readable:
                     continue
-                _pts_us, flags = struct.unpack(">QB", payload[:9])
-                h264 = payload[9:]
-                if first_frame_t is None:
-                    first_frame_t = time.monotonic()
-                frames += 1
-                if flags & 1:
-                    keyframes += 1
-                if has_annexb_start_code(h264):
-                    annexb_ok += 1
-                video_bytes += len(h264)
-            elif msg_type == MSG_PONG:
-                if len(payload) == 4:
-                    seq = struct.unpack(">I", payload)[0]
-                    sent_at = pending_pings.pop(seq, None)
-                    if sent_at is not None:
-                        rtt_ms = (time.monotonic() - sent_at) * 1000.0
-                        pong_rtts_ms.append(rtt_ms)
-            else:
-                # Ignore unknown or optional messages per protocol v1
-                pass
+
+                sock.settimeout(5.0)
+                msg_type, payload = read_frame(sock)
+
+                if msg_type == MSG_DEVICE_INFO:
+                    device_info = json.loads(payload.decode("utf-8"))
+                    print(
+                        "device-info: "
+                        f"model={device_info.get('model')} "
+                        f"size={device_info.get('width')}x{device_info.get('height')} "
+                        f"rotation={device_info.get('rotation')} "
+                        f"locked={device_info.get('locked')}"
+                    )
+                elif msg_type == MSG_VIDEO_CONFIG:
+                    if current_tier is not None:
+                        current_tier["end_t"] = time.monotonic()
+                        tier_stats.append(current_tier)
+                    video_config = json.loads(payload.decode("utf-8"))
+                    sps_raw = base64.b64decode(video_config.get("sps", ""))
+                    pps_raw = base64.b64decode(video_config.get("pps", ""))
+                    sps_nal = (sps_raw[0] & 0x1F) if sps_raw else -1
+                    pps_nal = (pps_raw[0] & 0x1F) if pps_raw else -1
+                    size_str = f"{video_config.get('width')}x{video_config.get('height')}"
+                    print(
+                        "video-config: "
+                        f"codec={video_config.get('codec')} "
+                        f"size={size_str} "
+                        f"sps={len(sps_raw)}B(nal={sps_nal}) "
+                        f"pps={len(pps_raw)}B(nal={pps_nal})"
+                    )
+                    current_tier = {
+                        "size": size_str,
+                        "start_t": time.monotonic(),
+                        "end_t": None,
+                        "frames": 0,
+                        "keyframes": 0,
+                        "bytes": 0,
+                    }
+                elif msg_type == MSG_VIDEO_FRAME:
+                    if len(payload) < 9:
+                        continue
+                    _pts_us, flags = struct.unpack(">QB", payload[:9])
+                    h264 = payload[9:]
+                    frames += 1
+                    is_kf = (flags & 1) != 0
+                    if is_kf:
+                        keyframes += 1
+                    if has_annexb_start_code(h264):
+                        annexb_ok += 1
+                    video_bytes += len(h264)
+                    if current_tier is not None:
+                        current_tier["frames"] += 1
+                        if is_kf:
+                            current_tier["keyframes"] += 1
+                        current_tier["bytes"] += len(h264)
+                    if pseudo_active:
+                        pseudo_off_frames += 1
+                        pseudo_off_bytes += len(h264)
+                elif msg_type == MSG_SCREEN_OFF_STATE:
+                    st = json.loads(payload.decode("utf-8"))
+                    pseudo_states.append(st)
+                    pseudo_active = bool(st.get("off", False))
+                    print(
+                        "screen-off-state: "
+                        f"off={st.get('off')} method={st.get('method')} "
+                        f"ok={st.get('ok')} detail={st.get('detail', '')}"
+                    )
+                elif msg_type == MSG_PONG:
+                    if len(payload) == 4:
+                        seq = struct.unpack(">I", payload)[0]
+                        sent_at = pending_pings.pop(seq, None)
+                        if sent_at is not None:
+                            pong_rtts_ms.append((time.monotonic() - sent_at) * 1000.0)
+        finally:
+            if pseudo_on_sent and not pseudo_off_sent:
+                try:
+                    send_screen_off(sock, False)
+                    print("Safety restore: sent set-screen-off OFF in finally")
+                except OSError:
+                    pass
+
+        if current_tier is not None:
+            current_tier["end_t"] = time.monotonic()
+            tier_stats.append(current_tier)
 
         elapsed = max(0.001, time.monotonic() - start_t)
         fps = frames / elapsed
@@ -263,6 +375,22 @@ def main() -> int:
             print(f"ping/pong: {len(pong_rtts_ms)}/{ping_seq} ok (avg RTT {avg_rtt:.2f} ms)")
         else:
             print(f"ping/pong: 0/{ping_seq} FAILED")
+
+        if len(tier_stats) > 1 or quality_list:
+            print("--- Per-Config Tier Stats ---")
+            for idx, t in enumerate(tier_stats, 1):
+                dur = max(0.001, (t["end_t"] or time.monotonic()) - t["start_t"])
+                tfps = t["frames"] / dur
+                tmbps = (t["bytes"] * 8.0) / dur / 1_000_000.0
+                print(
+                    f"  tier#{idx} {t['size']}: {t['frames']} frames "
+                    f"(kf={t['keyframes']}) in {dur:.2f}s -> {tfps:.2f} fps, {tmbps:.2f} Mbps"
+                )
+
+        if args.pseudo_off_seconds > 0:
+            print("--- Pseudo Screen-Off Test ---")
+            print(f"  states={pseudo_states}")
+            print(f"  frames_while_off={pseudo_off_frames} ({pseudo_off_bytes} bytes)")
 
         ok = (
             device_info is not None

@@ -54,6 +54,11 @@ public final class ScreenEncoder {
         this.listener = listener;
     }
 
+    public int getWidth() { return width; }
+    public int getHeight() { return height; }
+    public int getFps() { return fps; }
+    public int getBitrateBps() { return bitrateBps; }
+
     public void start() throws Exception {
         if (!running.compareAndSet(false, true)) {
             return;
