@@ -22,6 +22,23 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
+      - name: Run Swift logic unit tests
+        run: |
+          mkdir -p build
+          swiftc \
+            ios-client/Remote15/NetworkClassifier.swift \
+            ios-client/Remote15/DiagnosticLogStore.swift \
+            ios-client/Remote15/ToolbarLayoutMath.swift \
+            ios-client/Remote15/SessionHealth.swift \
+            tools/test_network_classifier.swift \
+            -o build/test_network_classifier
+          ./build/test_network_classifier
+          swiftc \
+            ios-client/Remote15/DisplayLayoutMath.swift \
+            tools/test_display_layout.swift \
+            -o build/test_display_layout
+          ./build/test_display_layout
+
       - name: Install XcodeGen
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then

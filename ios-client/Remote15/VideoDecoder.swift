@@ -70,6 +70,8 @@ final class VideoDecoder {
                 self.triggerKeyframeRequest()
                 return
             }
+            let dimensionsChanged = (self.lastWidth != 0 && self.lastHeight != 0)
+                && (self.lastWidth != width || self.lastHeight != height)
             self.lastSps = cleanSps
             self.lastPps = cleanPps
             self.lastWidth = width
@@ -77,7 +79,11 @@ final class VideoDecoder {
             self.formatDescription = desc
             self.awaitingKeyframe = true
             if let layer = self.displayLayer {
-                layer.flush()
+                if dimensionsChanged {
+                    layer.flushAndRemoveImage()
+                } else {
+                    layer.flush()
+                }
             }
         }
     }
@@ -113,20 +119,24 @@ final class VideoDecoder {
             let nals = Self.splitAnnexBNals(annexB)
             guard !nals.isEmpty else { return }
 
-            // Fallback: build format description if SPS/PPS arrive inline before video-config
-            if self.formatDescription == nil {
-                var inlineSps = self.lastSps
-                var inlinePps = self.lastPps
-                for nal in nals where !nal.isEmpty {
-                    let nalType = nal[nal.startIndex] & 0x1F
-                    if nalType == 7 { inlineSps = nal }
-                    else if nalType == 8 { inlinePps = nal }
-                }
-                if let s = inlineSps, let p = inlinePps,
-                   let desc = Self.makeFormatDescription(sps: s, pps: p) {
-                    self.lastSps = s
-                    self.lastPps = p
-                    self.formatDescription = desc
+            // Update or initialize format description if inline SPS/PPS arrive (including resolution changes)
+            var inlineSps: Data?
+            var inlinePps: Data?
+            for nal in nals where !nal.isEmpty {
+                let nalType = nal[nal.startIndex] & 0x1F
+                if nalType == 7 { inlineSps = nal }
+                else if nalType == 8 { inlinePps = nal }
+            }
+            if let s = inlineSps ?? self.lastSps,
+               let p = inlinePps ?? self.lastPps,
+               (self.formatDescription == nil || (inlineSps != nil && inlineSps != self.lastSps) || (inlinePps != nil && inlinePps != self.lastPps)),
+               let desc = Self.makeFormatDescription(sps: s, pps: p) {
+                let changed = (self.formatDescription != nil) && (s != self.lastSps || p != self.lastPps)
+                self.lastSps = s
+                self.lastPps = p
+                self.formatDescription = desc
+                if changed {
+                    self.displayLayer?.flush()
                 }
             }
 
@@ -385,12 +395,13 @@ final class VideoDecoder {
 }
 
 final class SampleBufferDisplayUIView: UIView {
-    override class var layerClass: AnyClass {
-        AVSampleBufferDisplayLayer.self
-    }
-
-    var displayLayer: AVSampleBufferDisplayLayer {
-        layer as! AVSampleBufferDisplayLayer
+    let displayLayer = AVSampleBufferDisplayLayer()
+    var rotationDegrees: Int = 0 {
+        didSet {
+            if oldValue != rotationDegrees {
+                setNeedsLayout()
+            }
+        }
     }
 
     override init(frame: CGRect) {
@@ -405,21 +416,51 @@ final class SampleBufferDisplayUIView: UIView {
 
     private func configureLayer() {
         backgroundColor = .black
+        clipsToBounds = true
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
+        layer.addSublayer(displayLayer)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.videoGravity = .resizeAspect
+        let normalized = ((rotationDegrees % 360) + 360) % 360
+        if normalized == 0 {
+            displayLayer.transform = CATransform3DIdentity
+            displayLayer.bounds = bounds
+            displayLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        } else {
+            let radians = CGFloat(normalized) * .pi / 180.0
+            let swapped = (normalized == 90 || normalized == 270)
+            let layerSize = swapped ? CGSize(width: bounds.height, height: bounds.width) : bounds.size
+            displayLayer.bounds = CGRect(origin: .zero, size: layerSize)
+            displayLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            displayLayer.transform = CATransform3DMakeRotation(radians, 0, 0, 1)
+        }
+        CATransaction.commit()
     }
 }
 
 struct VideoDisplayView: UIViewRepresentable {
     let decoder: VideoDecoder
+    var rotationDegrees: Int = 0
 
     func makeUIView(context: Context) -> SampleBufferDisplayUIView {
         let view = SampleBufferDisplayUIView()
+        view.rotationDegrees = rotationDegrees
         decoder.attach(layer: view.displayLayer)
         return view
     }
 
     func updateUIView(_ uiView: SampleBufferDisplayUIView, context: Context) {
         uiView.displayLayer.videoGravity = .resizeAspect
+        if uiView.rotationDegrees != rotationDegrees {
+            uiView.rotationDegrees = rotationDegrees
+            uiView.setNeedsLayout()
+        }
     }
 }

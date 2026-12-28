@@ -381,6 +381,24 @@ final class ConnectionManager: ObservableObject {
         sendRaw(frame)
     }
 
+    /// Re-sends the active quality/fps configuration without marking a manual override.
+    /// Prompts the daemon to re-query Android display dimensions/rotation and recreate
+    /// the encoder if Android rotated, or emit a recovery keyframe if unchanged.
+    func syncDisplayOrientation() {
+        netQueue.async { [weak self] in
+            guard let self = self,
+                  self.authenticated,
+                  self.initialSettingsDispatched,
+                  let conn = self.connection else { return }
+            let frame = RemoteProtocol.encodeSetQuality(self.targetQuality, fps: self.targetFps)
+            self.diagnosticLog.log(
+                .settings,
+                "Display orientation sync requested (quality=\(self.targetQuality.rawValue), fps=\(self.targetFps.rawValue))"
+            )
+            conn.send(content: frame, completion: .contentProcessed { _ in })
+        }
+    }
+
     private func sendRaw(_ data: Data) {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated, let conn = self.connection else { return }

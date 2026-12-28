@@ -2,31 +2,30 @@ import SwiftUI
 import UIKit
 
 /// Transparent UIKit multi-touch overlay that maps aspect-fit letterboxed touch coordinates
-/// to Android display pixels and emits full multi-pointer lifecycles (down/move/up/cancel)
-/// for concurrent fingers (two-finger pinch zoom, two-finger swipe, up to 10 pointers).
+/// to Android display pixels across all 4 orientation combinations and emits full multi-pointer
+/// lifecycles (down/move/up/cancel) for concurrent fingers (up to 10 pointers).
 struct TouchCaptureView: UIViewRepresentable {
-    var androidWidth: CGFloat
-    var androidHeight: CGFloat
+    var androidDisplaySize: DisplaySize
+    var videoFrameSize: DisplaySize
     var onTouch: (RemoteProtocol.TouchAction, UInt8, Float, Float) -> Void
 
     func makeUIView(context: Context) -> TouchOverlayUIView {
         let view = TouchOverlayUIView()
-        view.androidWidth = androidWidth
-        view.androidHeight = androidHeight
+        view.updateGeometry(androidDisplaySize: androidDisplaySize, videoFrameSize: videoFrameSize)
         view.onTouch = onTouch
         return view
     }
 
     func updateUIView(_ uiView: TouchOverlayUIView, context: Context) {
-        uiView.androidWidth = androidWidth
-        uiView.androidHeight = androidHeight
+        uiView.updateGeometry(androidDisplaySize: androidDisplaySize, videoFrameSize: videoFrameSize)
         uiView.onTouch = onTouch
     }
 }
 
 final class TouchOverlayUIView: UIView {
-    var androidWidth: CGFloat = 1200
-    var androidHeight: CGFloat = 2670
+    private var androidDisplaySize: DisplaySize = DisplayLayoutMath.defaultAndroidSize
+    private var videoFrameSize: DisplaySize = DisplayLayoutMath.defaultAndroidSize
+    private var lastLayoutBoundsSize: CGSize = .zero
     var onTouch: ((RemoteProtocol.TouchAction, UInt8, Float, Float) -> Void)?
 
     private struct ActiveTouch {
@@ -53,6 +52,29 @@ final class TouchOverlayUIView: UIView {
         isMultipleTouchEnabled = true
         isUserInteractionEnabled = true
         isExclusiveTouch = false
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    }
+
+    func updateGeometry(androidDisplaySize: DisplaySize, videoFrameSize: DisplaySize) {
+        let orientationChanged = self.androidDisplaySize.isLandscape != androidDisplaySize.isLandscape
+            || self.videoFrameSize.isLandscape != videoFrameSize.isLandscape
+        self.androidDisplaySize = androidDisplaySize
+        self.videoFrameSize = videoFrameSize
+        if orientationChanged {
+            cancelAllActivePointers()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if abs(bounds.size.width - lastLayoutBoundsSize.width) > 1.0
+            || abs(bounds.size.height - lastLayoutBoundsSize.height) > 1.0 {
+            let hadPriorLayout = lastLayoutBoundsSize.width > 1.0 && lastLayoutBoundsSize.height > 1.0
+            lastLayoutBoundsSize = bounds.size
+            if hadPriorLayout {
+                cancelAllActivePointers()
+            }
+        }
     }
 
     override func willMove(toWindow newWindow: UIWindow?) {
@@ -72,36 +94,22 @@ final class TouchOverlayUIView: UIView {
         return nil
     }
 
-    private func videoContentRect() -> CGRect {
-        let vw = bounds.width
-        let vh = bounds.height
-        guard vw > 0, vh > 0, androidWidth > 0, androidHeight > 0 else {
-            return .zero
-        }
-        let scale = min(vw / androidWidth, vh / androidHeight)
-        let cw = androidWidth * scale
-        let ch = androidHeight * scale
-        let ox = (vw - cw) * 0.5
-        let oy = (vh - ch) * 0.5
-        return CGRect(x: ox, y: oy, width: cw, height: ch)
-    }
-
-    /// Maps view-local touch location to Android pixel coordinates.
-    /// Allows a generous 20pt edge forgiveness margin for the initial finger, and always clamps
-    /// secondary concurrent fingers (`requireInside == false`) so two-finger pinch near letterbox
-    /// edges never drops the second finger.
+    /// Maps full-screen view-local touch location to Android logical pixel coordinates.
+    /// Initial finger touches (`requireInside == true`) inside real black letterbox/pillarbox bars
+    /// are ignored so they never mis-tap Android; flush top/side edges (including Android status bar)
+    /// map accurately. Active dragged pointers and secondary pinch fingers clamp safely.
     private func mapToAndroidPixels(_ point: CGPoint, requireInside: Bool) -> (Float, Float)? {
-        let rect = videoContentRect()
-        guard rect.width > 0, rect.height > 0 else { return nil }
-        if requireInside {
-            let tolerantRect = rect.insetBy(dx: -20, dy: -20)
-            guard tolerantRect.contains(point) else { return nil }
+        let container = DisplaySize(width: Double(bounds.width), height: Double(bounds.height))
+        guard let mapped = DisplayLayoutMath.mapTouchToAndroid(
+            point: DisplayPoint(x: Double(point.x), y: Double(point.y)),
+            container: container,
+            video: videoFrameSize,
+            androidDisplay: androidDisplaySize,
+            requireInside: requireInside
+        ) else {
+            return nil
         }
-        let clampedX = min(max(point.x - rect.minX, 0), rect.width)
-        let clampedY = min(max(point.y - rect.minY, 0), rect.height)
-        let ax = Float((clampedX / rect.width) * androidWidth)
-        let ay = Float((clampedY / rect.height) * androidHeight)
-        return (ax, ay)
+        return (Float(mapped.x), Float(mapped.y))
     }
 
     /// Removes any lingering pointer whose UITouch has already ended/cancelled or been deallocated.

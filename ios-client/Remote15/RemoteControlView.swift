@@ -41,126 +41,155 @@ struct RemoteControlView: View {
     @State private var toolbarMeasuredSize: CGSize = .zero
     @State private var loadedOrientationLandscape: Bool? = nil
 
-    private var androidWidth: CGFloat {
-        CGFloat(connection.deviceInfo?.width ?? 1200)
-    }
-
-    private var androidHeight: CGFloat {
-        CGFloat(connection.deviceInfo?.height ?? 2670)
+    private var displayGeometry: ResolvedDisplayGeometry {
+        DisplayLayoutMath.resolveDisplayGeometry(
+            deviceInfoWidth: connection.deviceInfo?.width,
+            deviceInfoHeight: connection.deviceInfo?.height,
+            deviceInfoRotation: connection.deviceInfo?.rotation,
+            videoConfigWidth: connection.videoConfig?.width,
+            videoConfigHeight: connection.videoConfig?.height
+        )
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let isLandscape = geo.size.width > geo.size.height
-            let containerSize = ToolbarSize(width: Double(geo.size.width), height: Double(geo.size.height))
-            let safeInsets = ToolbarInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
-            let itemSize = resolvedToolbarSize(isLandscape: isLandscape)
-            let dockedCenter = ToolbarLayoutMath.center(
-                for: savedToolbarPosition,
-                container: containerSize,
-                insets: safeInsets,
-                itemSize: itemSize,
-                margin: 6
+        let geometry = displayGeometry
+        ZStack {
+            // Layer 1: Truly edge-to-edge full screen (ignores ALL safe areas so Android status bar
+            // and landscape video fill the physical display and top-edge touches map accurately).
+            Color.black
+                .ignoresSafeArea()
+
+            VideoDisplayView(
+                decoder: connection.videoDecoder,
+                rotationDegrees: geometry.videoLayerRotationDegrees
             )
-            let liveCenter = isDraggingToolbar
-                ? ToolbarLayoutMath.clampPoint(
-                    ToolbarPoint(
-                        x: dockedCenter.x + Double(toolbarDragOffset.width),
-                        y: dockedCenter.y + Double(toolbarDragOffset.height)
-                    ),
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
+
+            TouchCaptureView(
+                androidDisplaySize: geometry.androidDisplaySize,
+                videoFrameSize: geometry.videoFrameSize
+            ) { action, pointerId, x, y in
+                let locked = connection.deviceInfo?.isKeyguardActive ?? false
+                let allowLocked = connection.deviceInfo?.supportsLockScreenInput ?? false
+                guard connection.state == .connected, (!locked || allowLocked) else {
+                    return
+                }
+                connection.sendTouch(action: action, pointerId: pointerId, x: x, y: y)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
+
+            // Layer 2: Dismiss backdrop when unified control panel or text bar is open
+            if showingControlPanel || showingTextBar {
+                Color.black.opacity(0.32)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            showingControlPanel = false
+                            showingTextBar = false
+                            textFieldFocused = false
+                        }
+                    }
+            }
+
+            // Layer 3: Safe-area-aware HUD, rotate hint, alert banners, modal panels, and floating toolbar
+            GeometryReader { geo in
+                let isLandscape = geo.size.width > geo.size.height
+                let containerSize = ToolbarSize(width: Double(geo.size.width), height: Double(geo.size.height))
+                let safeInsets = ToolbarInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
+                let itemSize = resolvedToolbarSize(isLandscape: isLandscape)
+                let dockedCenter = ToolbarLayoutMath.center(
+                    for: savedToolbarPosition,
                     container: containerSize,
                     insets: safeInsets,
                     itemSize: itemSize,
                     margin: 6
                 )
-                : dockedCenter
-
-            ZStack {
-                Color.black.ignoresSafeArea()
-
-                VideoDisplayView(decoder: connection.videoDecoder)
-                    .ignoresSafeArea()
-
-                TouchCaptureView(
-                    androidWidth: androidWidth,
-                    androidHeight: androidHeight
-                ) { action, pointerId, x, y in
-                    let locked = connection.deviceInfo?.isKeyguardActive ?? false
-                    let allowLocked = connection.deviceInfo?.supportsLockScreenInput ?? false
-                    guard connection.state == .connected, (!locked || allowLocked) else {
-                        return
-                    }
-                    connection.sendTouch(action: action, pointerId: pointerId, x: x, y: y)
-                }
-                .ignoresSafeArea()
-
-                // Dismiss backdrop when unified control panel or text bar is open
-                if showingControlPanel || showingTextBar {
-                    Color.black.opacity(0.32)
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                showingControlPanel = false
-                                showingTextBar = false
-                                textFieldFocused = false
-                            }
-                        }
-                }
-
-                // Top stats overlay, alert banners, and modal panels (kept clear of floating toolbar edge)
+                let liveCenter = isDraggingToolbar
+                    ? ToolbarLayoutMath.clampPoint(
+                        ToolbarPoint(
+                            x: dockedCenter.x + Double(toolbarDragOffset.width),
+                            y: dockedCenter.y + Double(toolbarDragOffset.height)
+                        ),
+                        container: containerSize,
+                        insets: safeInsets,
+                        itemSize: itemSize,
+                        margin: 6
+                    )
+                    : dockedCenter
+                let showRotateHint = connection.state == .connected
+                    && DisplayLayoutMath.shouldShowRotateToLandscapeHint(
+                        androidDisplay: geometry.androidDisplaySize,
+                        container: DisplaySize(width: Double(geo.size.width), height: Double(geo.size.height))
+                    )
                 let bottomClearance: CGFloat = savedToolbarPosition.edge == .bottom ? 62 : 12
-                VStack(spacing: 8) {
-                    topOverlayBar
-                    alertBanners
-                    Spacer()
 
-                    if showingTextBar {
-                        textAndClipboardPanel(isLandscape: isLandscape)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                            .padding(.bottom, bottomClearance)
+                ZStack {
+                    VStack(spacing: 8) {
+                        topOverlayBar
+                        if showRotateHint {
+                            rotateToLandscapeHintPill
+                        }
+                        alertBanners
+                        Spacer()
+
+                        if showingTextBar {
+                            textAndClipboardPanel(isLandscape: isLandscape)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                                .padding(.bottom, bottomClearance)
+                        }
+
+                        if showingControlPanel {
+                            unifiedControlPanel(isLandscape: isLandscape, maxHeight: geo.size.height * 0.70)
+                                .transition(.scale(scale: 0.95).combined(with: .opacity))
+                                .padding(.bottom, bottomClearance)
+                        }
                     }
+                    .padding(.horizontal, isLandscape ? 16 : 12)
+                    .padding(.bottom, isLandscape ? 6 : 10)
 
-                    if showingControlPanel {
-                        unifiedControlPanel(isLandscape: isLandscape, maxHeight: geo.size.height * 0.70)
-                            .transition(.scale(scale: 0.95).combined(with: .opacity))
-                            .padding(.bottom, bottomClearance)
+                    // Draggable & edge-snapping floating toolbar / collapsed moon ball
+                    floatingToolbarOverlay(
+                        isLandscape: isLandscape,
+                        containerSize: containerSize,
+                        safeInsets: safeInsets,
+                        itemSize: itemSize,
+                        dockedCenter: dockedCenter
+                    )
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: ToolbarSizePreferenceKey.self, value: proxy.size)
+                        }
+                    )
+                    .scaleEffect(isDraggingToolbar ? (toolbarCollapsed ? 1.08 : 1.025) : 1.0)
+                    .position(x: CGFloat(liveCenter.x), y: CGFloat(liveCenter.y))
+                    .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.82), value: isDraggingToolbar)
+                }
+                .coordinateSpace(name: "remoteRoot")
+                .onPreferenceChange(ToolbarSizePreferenceKey.self) { newSize in
+                    if newSize.width > 1 && newSize.height > 1 {
+                        toolbarMeasuredSize = newSize
                     }
                 }
-                .padding(.horizontal, isLandscape ? 20 : 12)
-                .padding(.bottom, isLandscape ? 6 : 10)
-
-                // Draggable & edge-snapping floating toolbar / collapsed moon ball
-                floatingToolbarOverlay(
-                    isLandscape: isLandscape,
-                    containerSize: containerSize,
-                    safeInsets: safeInsets,
-                    itemSize: itemSize,
-                    dockedCenter: dockedCenter
-                )
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear.preference(key: ToolbarSizePreferenceKey.self, value: proxy.size)
-                    }
-                )
-                .scaleEffect(isDraggingToolbar ? (toolbarCollapsed ? 1.08 : 1.025) : 1.0)
-                .position(x: CGFloat(liveCenter.x), y: CGFloat(liveCenter.y))
-                .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.82), value: isDraggingToolbar)
-            }
-            .coordinateSpace(name: "remoteRoot")
-            .onPreferenceChange(ToolbarSizePreferenceKey.self) { newSize in
-                if newSize.width > 1 && newSize.height > 1 {
-                    toolbarMeasuredSize = newSize
+                .onAppear {
+                    syncToolbarOrientation(isLandscape: isLandscape)
                 }
-            }
-            .onAppear {
-                syncToolbarOrientation(isLandscape: isLandscape)
-            }
-            .onChange(of: isLandscape) { newIsLandscape in
-                syncToolbarOrientation(isLandscape: newIsLandscape)
+                .onChange(of: isLandscape) { newIsLandscape in
+                    syncToolbarOrientation(isLandscape: newIsLandscape)
+                    if connection.state == .connected {
+                        connection.syncDisplayOrientation()
+                    }
+                }
+                .onChange(of: toolbarCollapsed) { _ in
+                    toolbarMeasuredSize = .zero
+                }
             }
         }
         .preferredColorScheme(.dark)
-        .statusBarHidden(false)
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .defersSystemGestures(on: .all)
         .sheet(isPresented: $showingDiagnosticLog) {
             DiagnosticLogView(
                 logStore: connection.diagnosticLog,
@@ -192,6 +221,7 @@ struct RemoteControlView: View {
             loadedOrientationLandscape = isLandscape
             isDraggingToolbar = false
             toolbarDragOffset = .zero
+            toolbarMeasuredSize = .zero
             savedToolbarPosition = ToolbarPositionStore.load(isLandscape: isLandscape)
         }
     }
@@ -503,6 +533,23 @@ struct RemoteControlView: View {
             Spacer()
         }
         .padding(.top, 4)
+    }
+
+    private var rotateToLandscapeHintPill: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "rotate.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(YueYaoTheme.warmGlow)
+            Text("安卓已横屏 · 旋转 iPhone 可全屏操控")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(YueYaoTheme.textPrimary.opacity(0.92))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(YueYaoTheme.cardBorder, lineWidth: 0.7))
+        .allowsHitTesting(false)
+        .transition(.opacity)
     }
 
     @ViewBuilder
@@ -1054,9 +1101,9 @@ struct RemoteControlView: View {
                 HStack(spacing: 8) {
                     Button {
                         YueYaoHaptics.light()
-                        connection.requestKeyframe()
+                        connection.syncDisplayOrientation()
                     } label: {
-                        Label("关键帧", systemImage: "arrow.clockwise")
+                        Label("刷新画面", systemImage: "arrow.clockwise")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(YueYaoTheme.textPrimary)
                             .frame(maxWidth: .infinity)

@@ -188,6 +188,7 @@ struct ContentView: View {
             .scrollContentBackground(.hidden)
         }
         .preferredColorScheme(.dark)
+        .statusBarHidden(false)
         .onAppear {
             wifiMonitor.refresh()
             reloadPreferences(for: currentRoute)
