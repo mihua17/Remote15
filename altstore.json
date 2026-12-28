@@ -25,6 +25,15 @@
       },
       "versions": [
         {
+          "version": "1.1.0",
+          "buildVersion": "7",
+          "date": "2026-12-28T13:02:24Z",
+          "localizedDescription": "v1.1.0 新增：AltStore/LCSign 官方应用源；锁屏连接与机主手动输 PIN 解锁（不绕过锁屏、限频防爆破、零坐标日志、BFU Token 路径迁移）；单连接双向断点续传文件传输（128KB 分片、双端 SHA-256 校验、P3 低优先队列不卡心跳与视频）。完整保留 v1.0.1 全部稳定性修复。",
+          "downloadURL": "https://github.com/mihua17/YueYao/releases/download/v1.1.0/YueYao.ipa",
+          "size": 2015466,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "1.0.1",
           "buildVersion": "6",
           "date": "2026-12-28T11:24:19Z",
