@@ -5,7 +5,7 @@
 <h1 align="center">月遥 YueYao</h1>
 
 <p align="center">
-  用 iPhone 低延迟远程控制已 root 的安卓手机（原名 Remote15，借鉴 scrcpy 守护进程思路）
+  用 iPhone 低延迟远程控制已 root 的安卓手机（借鉴 scrcpy 守护进程思路）
 </p>
 
 ---
