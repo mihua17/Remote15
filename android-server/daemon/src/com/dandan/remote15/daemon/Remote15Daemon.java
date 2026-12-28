@@ -32,7 +32,7 @@ import javax.crypto.spec.SecretKeySpec;
  *   app_process -Djava.class.path=<jar> / com.dandan.remote15.daemon.Remote15Daemon <tokenFile> [port]
  */
 public final class Remote15Daemon {
-    public static final String VERSION = "0.3.1";
+    public static final String VERSION = "1.0.0";
     private static final int DEFAULT_SHORT_SIDE = 720;
     private static final int DEFAULT_FPS = 60;
     private static final int DEFAULT_BITRATE_BPS = 6_000_000;

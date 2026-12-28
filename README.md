@@ -16,6 +16,17 @@
 
 与依赖电脑运行 ADB 转发的传统投屏不同，月遥将服务端常驻在安卓本机，iPhone 无需实现 ADB 协议即可直接控制手机。
 
+## 正式发布：v1.0.0
+
+首个正式版 **v1.0.0**（iOS `1.0.0 (5)` / 安卓守护端 `1.0.0` / KernelSU 模块 `1.0.0`，`versionCode=5`）已发布，完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+
+- **主要功能**：H.264 硬件编码低延迟控屏、**原画 / 720p / 480p** 三档画质与 **30 / 60 / 90 / 120 fps** 四档帧率切换、48 kHz **AAC-LC** 系统音频、整段中文上屏与双向剪贴板、真多点触控捏合缩放、**同局域网自动判定与首页缓存预判修复**（经 Tailscale 回家连接前首页与历史卡片即显示同局域网与原画/120fps/有声默认项，换网自动失效回退）、持久伪熄屏、主机历史记录、性能统计浮层、可拖动边缘吸附悬浮工具栏、诊断日志导出、Token `HMAC-SHA256` 鉴权与 KernelSU root 开机自启模块。
+- **安装方式**：
+  1. **iPhone 客户端**：在 [GitHub Releases (`v1.0.0`)](https://github.com/mihua17/YueYao/releases/tag/v1.0.0) 下载未签名 **`YueYao.ipa`**（或通过手动 `workflow_dispatch` 触发 CI 构建），使用 AltStore / SideStore / Sideloadly 自签安装并信任证书。
+  2. **安卓服务端（推荐 KernelSU 模块）**：将 `YueYao-ksu-module.zip` 放入手机 `/sdcard/Download/YueYao-ksu-module.zip`，在 KernelSU 管理器中本地刷入并重启手机即可 root 自启。
+  3. **Token 与连接**：在手机 `/data/local/tmp/remote15-token`（权限 `600`）写入 `<your-token>`，iPhone 端主机填入 `<phone-lan-ip>` 或 `<tailscale-ip>`、端口 `28183`、粘贴 `<your-token>` 连接。
+- **已知限制摘要**：仅限局域网或 Tailscale 内网使用（严禁端口转发到公网）；锁屏时拒绝输入注入不绕过锁屏；真 `sysfs` 背光 0 伪熄屏需要刷入 KernelSU root 模块；未签名 IPA 需个人证书自签并按期续签（详见下方 [已知限制](#已知限制)）。
+
 ## 核心特性
 
 - **零依赖安卓守护端（~33 KB dex jar）**：
@@ -27,7 +38,7 @@
 - **原生 iOS 客户端「月遥」（SwiftUI, iOS 16+）**：
   - 深蓝夜色 + 暖橙光晕 + 弯月主题，支持竖屏与横屏自适应布局及触觉反馈（Haptics）。
   - `NWConnection` 低延迟 TCP（`TCP_NODELAY`）、`AVSampleBufferDisplayLayer` 硬解渲染与 `AVAudioEngine` + `AVAudioConverter` 低延迟 AAC 播放（小抖动缓冲 + 粗粒度时间戳音画同步，音量跟随系统）。
-  - **真同局域网判定 + 诊断日志 + 分链路偏好记忆**：连接前按 `en0` 与拨号地址给出预判标签；连接后由服务端 `device-info` 上报本机 `wlan` 私有 IPv4 列表（`lanIps`，排除 Tailscale `100.x` 与回环），iPhone 以 `en0` IP + 掩码逐项核验——即使经 Tailscale `100.x` 连接，只要双方同处同一 Wi-Fi 子网即自动判定为 **`同局域网`** 并在自动模式下升级至 **原画 + 120 fps + 音频开启**（手动选择绝不被覆盖）；跨子网或无 Wi-Fi 保持 **`远程`** 默认 **720p + 60 fps + 静音**。内置持久化 **诊断日志页**（保留最近 500 条、不含 Token），支持一键复制与系统分享导出纯文本。
+  - **真同局域网判定 + 首页缓存预判 + 诊断日志 + 分链路偏好记忆**：连接后由服务端 `device-info` 上报本机 `wlan` 私有 IPv4 列表（`lanIps`，排除 Tailscale `100.x` 与回环），iPhone 以 `en0` IP + 掩码逐项核验——即使经 Tailscale `100.x` 连接，只要双方同处同一 Wi-Fi 子网即自动判定为 **`同局域网`** 并在自动模式下升级至 **原画 + 120 fps + 音频开启**（手动选择绝不被覆盖），同时按主机持久化缓存 `lanIps` 与判定结果；下次在首页连接前与历史记录卡片中会用当前 `en0` 子网实时重算缓存，同网直接显示 **`同局域网`** 及原画/120fps/有声默认项，换网或断开 Wi-Fi 时缓存失效并自动回退原预判（**`远程`** / 720p / 60fps / 静音）。内置持久化 **诊断日志页**（保留最近 500 条、不含 Token、缓存状态日志不含真实 IP），支持一键复制与系统分享导出纯文本。
   - **卡片式连接历史**：成功鉴权后自动保存主机与端口（最多 10 条，最近优先去重），实时显示 `同局域网` / `远程` 标签，支持点选回填、一键直连（同样走连接时最终地址分类逻辑）、左滑删除与一键清空；配对 token 仅存 iOS Keychain。
   - **可拖动边缘吸附悬浮工具栏与弯月浮球 + 统一控制面板 + 文本/剪贴板快捷栏**：展开工具栏左侧带独立拖动手柄（亦支持长按后拖动，绝不与按钮点击冲突），收起后的弯月浮球支持自由拖动并自动吸附最近边缘，竖屏/横屏分别记忆停靠位置；单手切换画质、30/60/90/120 帧率、系统音频、持久伪熄屏（`0x34`/`0x35`，断开与守护重启后保持，仅显式关闭或物理亮屏恢复）、诊断日志、整段文字发送与双向剪贴板。
   - **真多点触控采集**：UIKit 多点触控层支持并发多指（含边缘容错与指针清理），支持双指缩放与双指滑动。
@@ -179,8 +190,9 @@ YueYao/
 │   ├── 技术方案.md              # 完整技术方案
 │   ├── PHASE0.md               # Phase 0 真机可行性验证报告
 │   └── PHASE1.md               # Phase 1 实测与里程碑记录
-└── .github/workflows/
-    └── build-ios.yml           # 手动触发（workflow_dispatch）构建未签名 YueYao.ipa
+├── .github/workflows/
+│   └── build-ios.yml           # 手动触发（workflow_dispatch）构建未签名 YueYao.ipa
+└── CHANGELOG.md                # 版本更新日志
 ```
 
 ## 已知限制

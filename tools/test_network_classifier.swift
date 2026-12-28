@@ -1,9 +1,10 @@
 import Foundation
 
-/// Standalone Swift test suite for YueYao v0.3.1 core logic:
-/// - NetworkClassifier (preliminary + post-connect real same-LAN detection, incl. Tailscale 100.x + same subnet)
+/// Standalone Swift test suite for YueYao v1.0.0 core logic:
+/// - NetworkClassifier (preliminary + cached homepage pre-judgment + post-connect real same-LAN detection)
+/// - HostLanCacheStore (per-host UserDefaults persistence across app launches, RFC1918 filtering, cache update)
 /// - ResolvedSessionSettings (auto upgrade to 原画/120fps/audio ON vs manual selections never overridden)
-/// - DiagnosticLogStore (500-entry ring buffer, disk persistence across launches, token redaction, plain-text export)
+/// - DiagnosticLogStore (500-entry ring buffer, disk persistence across launches, token redaction, cache logs without IPs, plain-text export)
 /// - ToolbarLayoutMath & ToolbarPositionStore (4-edge snapping, safe-area clamping, per-orientation memory, drag threshold)
 ///
 /// Compile & run from repository root:
@@ -48,7 +49,7 @@ struct TestNetworkClassifier {
     }
 
     static func main() {
-        print("=== YueYao v0.3.1 Real Same-LAN Detection, Diagnostic Log & Toolbar Math Tests ===")
+        print("=== YueYao v1.0.0 Same-LAN Cache, Classifier, Diagnostic Log & Toolbar Math Tests ===")
 
         let homeWifi24 = LocalIPv4Interface(ip: "192.168.50.10", netmask: "255.255.255.0")
         let corpWifi16 = LocalIPv4Interface(ip: "10.20.1.5", netmask: "255.255.0.0")
@@ -271,7 +272,7 @@ struct TestNetworkClassifier {
         expect(store2.entries.first?.message, "sample #22 rtt=22ms", "DiagnosticLogStore trims oldest entries FIFO")
 
         let exported = store2.exportPlainText(
-            appVersion: "0.3.1",
+            appVersion: "1.0.0",
             liveWifi: homeWifi24,
             lastDialedHost: "100.64.12.34",
             lastDaemonLanIps: ["192.168.50.88"],
@@ -371,6 +372,160 @@ struct TestNetworkClassifier {
             ToolbarPositionStore.save(SavedToolbarPosition(edge: .right, fraction: 0.75), isLandscape: true, defaults: testDefaults)
             expect(ToolbarPositionStore.load(isLandscape: false, defaults: testDefaults), SavedToolbarPosition(edge: .top, fraction: 0.25), "portrait toolbar position persisted separately")
             expect(ToolbarPositionStore.load(isLandscape: true, defaults: testDefaults), SavedToolbarPosition(edge: .right, fraction: 0.75), "landscape toolbar position persisted separately")
+        }
+
+        // 6. Homepage pre-judgment with cached daemon LAN info (v1.0.0 bug fix)
+        let cacheSuiteName = "yueyao.lancache.test.\(UUID().uuidString)"
+        if let cacheDefaults = UserDefaults(suiteName: cacheSuiteName) {
+            defer { cacheDefaults.removePersistentDomain(forName: cacheSuiteName) }
+
+            let tsHost = "100.64.12.34"
+            let otherSubnetWifi = LocalIPv4Interface(ip: "192.168.99.10", netmask: "255.255.255.0")
+
+            // (c) No cache -> original pre-judgment unchanged
+            let cacheStore1 = HostLanCacheStore(defaults: cacheDefaults)
+            expect(cacheStore1.entry(for: tsHost), nil, "homepage cache: initially no cache for Tailscale host")
+
+            let noCacheTsEval = NetworkClassifier.evaluatePreliminary(
+                dialedHost: tsHost,
+                localWifi: homeWifi24,
+                cachedEntry: cacheStore1.entry(for: tsHost)
+            )
+            expect(noCacheTsEval.route, .remote, "no cache: Tailscale host keeps original pre-judgment => remote")
+            expect(noCacheTsEval.cacheStatus, .noCache, "no cache: cacheStatus == .noCache")
+            let noCacheSettings = ResolvedSessionSettings.resolve(route: noCacheTsEval.route, routePref: .autoAll)
+            expect(noCacheSettings.qualityPreset, "720p", "no cache: auto quality defaults to 720p")
+            expect(noCacheSettings.fps, 60, "no cache: auto fps defaults to 60")
+            expect(noCacheSettings.audioEnabled, false, "no cache: auto audio defaults to OFF")
+
+            let noCacheDirectLanEval = NetworkClassifier.evaluatePreliminary(
+                dialedHost: "192.168.50.88",
+                localWifi: homeWifi24,
+                cachedEntry: cacheStore1.entry(for: "192.168.50.88")
+            )
+            expect(noCacheDirectLanEval.route, .sameLan, "no cache: direct same-subnet LAN IP keeps original pre-judgment => sameLan")
+            expect(noCacheDirectLanEval.cacheStatus, .noCache, "no cache: direct LAN IP reports cacheStatus == .noCache")
+
+            // Simulate successful connection over Tailscale at home: authoritative post-connect updates cache
+            // Also include non-RFC1918 IPs to verify cache sanitizes strictly to RFC1918 private IPv4
+            let postHome = NetworkClassifier.evaluatePostConnect(
+                dialedHost: tsHost,
+                localWifi: homeWifi24,
+                daemonLanIps: ["100.64.12.34", "127.0.0.1", "192.168.50.88"]
+            )
+            expect(postHome.route, .sameLan, "post-connect authoritative check upgrades Tailscale -> sameLan")
+            cacheStore1.update(host: "  \(tsHost)  ", daemonLanIps: postHome.daemonLanIps, route: postHome.route)
+
+            // Simulate app relaunch: fresh HostLanCacheStore reads persisted cache from UserDefaults
+            let cacheStore2 = HostLanCacheStore(defaults: cacheDefaults)
+            let reloadedEntry = cacheStore2.entry(for: tsHost)
+            expectTrue(reloadedEntry != nil, "cache persists across app launches in UserDefaults")
+            expect(reloadedEntry?.daemonLanIps, ["192.168.50.88"], "cache stores only sanitized RFC1918 daemon LAN IPs")
+            expect(reloadedEntry?.lastRoute, .sameLan, "cache persists real post-connect verdict (.sameLan)")
+
+            // (a) Cached same-network -> homepage directly shows same-LAN & 原画 / 120fps / audio ON
+            let cacheHitEval = NetworkClassifier.evaluatePreliminary(
+                dialedHost: tsHost,
+                localWifi: homeWifi24,
+                cachedEntry: reloadedEntry
+            )
+            expect(cacheHitEval.route, .sameLan, "cached same-network: Tailscale host homepage pre-judgment => sameLan")
+            expect(cacheHitEval.cacheStatus, .cacheHit, "cached same-network: cacheStatus == .cacheHit")
+            expect(cacheHitEval.matchedDaemonLanIp, "192.168.50.88", "cached same-network: matches cached daemon LAN IP")
+            let cacheHitSettings = ResolvedSessionSettings.resolve(route: cacheHitEval.route, routePref: .autoAll)
+            expect(cacheHitSettings.qualityPreset, "native", "cached same-network: homepage auto defaults to native (原画)")
+            expect(cacheHitSettings.fps, 120, "cached same-network: homepage auto defaults to 120fps")
+            expect(cacheHitSettings.audioEnabled, true, "cached same-network: homepage auto defaults to audio ON")
+
+            // History item classification synced with same cache
+            let historyRouteAtHome = NetworkClassifier.classify(
+                targetHost: tsHost,
+                localWifi: homeWifi24,
+                cachedEntry: cacheStore2.entry(for: tsHost)
+            )
+            expect(historyRouteAtHome, .sameLan, "cached same-network: history item label syncs to sameLan")
+
+            // Manual per-route preferences NOT polluted when homepage uses cached sameLan
+            let isolatedPrefs: [NetworkRoute: RoutePreferenceSnapshot] = [
+                .sameLan: .autoAll,
+                .remote: RoutePreferenceSnapshot(quality: "480p", fps: "30", audio: "off")
+            ]
+            let homeWithRemoteManual = ResolvedSessionSettings.resolve(
+                route: cacheHitEval.route,
+                routePref: isolatedPrefs[cacheHitEval.route]!
+            )
+            expect(homeWithRemoteManual.qualityPreset, "native", "cached sameLan auto unaffected by saved remote manual 480p")
+            expect(homeWithRemoteManual.fps, 120, "cached sameLan auto unaffected by saved remote manual 30fps")
+            expect(homeWithRemoteManual.audioEnabled, true, "cached sameLan auto unaffected by saved remote manual audio OFF")
+
+            let sameLanManualSnapshot = RoutePreferenceSnapshot(quality: "720p", fps: "90", audio: "off")
+            let homeWithSameLanManual = ResolvedSessionSettings.resolve(
+                route: cacheHitEval.route,
+                routePref: sameLanManualSnapshot
+            )
+            expect(homeWithSameLanManual.qualityPreset, "720p", "cached sameLan preserves explicit sameLan manual quality 720p")
+            expect(homeWithSameLanManual.fps, 90, "cached sameLan preserves explicit sameLan manual fps 90")
+            expect(homeWithSameLanManual.audioEnabled, false, "cached sameLan preserves explicit sameLan manual audio OFF")
+
+            // (b) Subnet changed -> cache invalidated for display, falls back to existing pre-judgment (remote / 720p)
+            let subnetChangedEval = NetworkClassifier.evaluatePreliminary(
+                dialedHost: tsHost,
+                localWifi: otherSubnetWifi,
+                cachedEntry: reloadedEntry
+            )
+            expect(subnetChangedEval.route, .remote, "subnet changed: Tailscale host falls back to remote")
+            expect(subnetChangedEval.cacheStatus, .cacheInvalidated, "subnet changed: cacheStatus == .cacheInvalidated")
+            let subnetChangedSettings = ResolvedSessionSettings.resolve(route: subnetChangedEval.route, routePref: .autoAll)
+            expect(subnetChangedSettings.qualityPreset, "720p", "subnet changed: falls back to 720p default")
+            expect(subnetChangedSettings.fps, 60, "subnet changed: falls back to 60fps default")
+            expect(subnetChangedSettings.audioEnabled, false, "subnet changed: falls back to audio OFF default")
+
+            let historyRouteAway = NetworkClassifier.classify(
+                targetHost: tsHost,
+                localWifi: otherSubnetWifi,
+                cachedEntry: cacheStore2.entry(for: tsHost)
+            )
+            expect(historyRouteAway, .remote, "subnet changed: history item label syncs to remote")
+
+            // Wi-Fi turned off (cellular, en0 == nil) -> cache invalidated, falls back to remote
+            let noWifiInvalidatedEval = NetworkClassifier.evaluatePreliminary(
+                dialedHost: tsHost,
+                localWifi: nil,
+                cachedEntry: reloadedEntry
+            )
+            expect(noWifiInvalidatedEval.route, .remote, "Wi-Fi unavailable: cached entry invalidated => remote")
+            expect(noWifiInvalidatedEval.cacheStatus, .cacheInvalidated, "Wi-Fi unavailable: cacheStatus == .cacheInvalidated")
+
+            // Post-connect authoritative recheck updates cache when daemon moved to another subnet
+            let postMoved = NetworkClassifier.evaluatePostConnect(
+                dialedHost: tsHost,
+                localWifi: homeWifi24,
+                daemonLanIps: ["10.20.30.40"]
+            )
+            expect(postMoved.route, .remote, "post-connect authoritative check overrides stale cache when daemon moved")
+            cacheStore2.update(host: tsHost, daemonLanIps: postMoved.daemonLanIps, route: postMoved.route)
+            let afterMovedEval = NetworkClassifier.evaluatePreliminary(
+                dialedHost: tsHost,
+                localWifi: homeWifi24,
+                cachedEntry: cacheStore2.entry(for: tsHost)
+            )
+            expect(afterMovedEval.route, .remote, "updated cache reflects daemon's new subnet => remote on home Wi-Fi")
+            expect(afterMovedEval.cacheStatus, .cacheInvalidated, "updated cache mismatched with home en0 => cacheInvalidated")
+
+            // Diagnostic log records cache_hit / cache_invalidated / no_cache WITHOUT real IP literals
+            let cacheLogFile = tmpDir.appendingPathComponent("cache-diag.json")
+            let cacheLogStore = DiagnosticLogStore(storageURL: cacheLogFile, maxEntries: 50)
+            cacheLogStore.logSync(.detect, cacheHitEval.cacheDiagnosticMessage ?? "")
+            cacheLogStore.logSync(.detect, subnetChangedEval.cacheDiagnosticMessage ?? "")
+            cacheLogStore.logSync(.detect, noCacheTsEval.cacheDiagnosticMessage ?? "")
+            let cacheExport = cacheLogStore.exportPlainText(appVersion: "1.0.0")
+            expectTrue(utf8Contains(cacheExport, "cache_hit"), "diagnostic log records cache_hit")
+            expectTrue(utf8Contains(cacheExport, "cache_invalidated (subnet changed)"), "diagnostic log records cache_invalidated (subnet changed)")
+            expectTrue(utf8Contains(cacheExport, "no_cache"), "diagnostic log records no_cache")
+            expectTrue(!utf8Contains(cacheExport, tsHost), "cache diagnostic log omits dialed IP")
+            expectTrue(!utf8Contains(cacheExport, "192.168.50.88"), "cache diagnostic log omits daemon LAN IP")
+            expectTrue(!utf8Contains(cacheExport, "192.168.50.10"), "cache diagnostic log omits en0 Wi-Fi IP")
+            expectTrue(!utf8Contains(cacheExport, "192.168.99.10"), "cache diagnostic log omits changed en0 Wi-Fi IP")
         }
 
         // Labels

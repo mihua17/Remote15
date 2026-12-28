@@ -147,14 +147,22 @@ final class ConnectionManager: ObservableObject {
         // Defense-in-depth: register secret in memory only so it can never be written to diagnostic logs.
         diagnosticLog.registerSensitiveToken(trimmedToken)
 
-        let prelimEval = NetworkClassifier.evaluatePreliminary(dialedHost: trimmedHost, localWifi: localWifi)
+        let cachedEntry = HostLanCacheStore.shared.entry(for: trimmedHost)
+        let prelimEval = NetworkClassifier.evaluatePreliminary(
+            dialedHost: trimmedHost,
+            localWifi: localWifi,
+            cachedEntry: cachedEntry
+        )
         let prelimPrefs = ConnectionPreferences.loadSnapshot(for: route)
         let prelimResolved = ResolvedSessionSettings.resolve(route: route, routePref: prelimPrefs)
 
         diagnosticLog.log(.session, "Connect initiated -> dialed=\(trimmedHost):\(port)")
+        if let cacheMsg = prelimEval.cacheDiagnosticMessage {
+            diagnosticLog.log(.detect, cacheMsg)
+        }
         diagnosticLog.log(
             .detect,
-            "Pre-connect preliminary verdict=\(prelimEval.route.label), dialed=\(trimmedHost), en0=\(localWifi?.displayText ?? "none"), summary=\(prelimEval.summary); steps=[\(prelimEval.steps.joined(separator: " | "))]"
+            "Pre-connect preliminary verdict=\(prelimEval.route.label), cacheStatus=\(prelimEval.cacheStatus?.rawValue ?? "none"), dialed=\(trimmedHost), en0=\(localWifi?.displayText ?? "none"), summary=\(prelimEval.summary); steps=[\(prelimEval.steps.joined(separator: " | "))]"
         )
         diagnosticLog.log(
             .settings,
@@ -616,6 +624,17 @@ final class ConnectionManager: ObservableObject {
                     legacyDaemonLanIp: info.lanIp
                 )
                 sessionRoute = eval.route
+
+                // Persist authoritative post-connect daemon LAN IPs + verdict for future homepage pre-judgment
+                let savedCache = HostLanCacheStore.shared.update(
+                    host: activeHost,
+                    daemonLanIps: eval.daemonLanIps,
+                    route: eval.route
+                )
+                diagnosticLog.log(
+                    .detect,
+                    "LAN cache updated for host (cachedIpCount=\(savedCache?.daemonLanIps.count ?? 0), verdict=\(eval.route.label))"
+                )
 
                 let routePref = ConnectionPreferences.loadSnapshot(for: eval.route)
                 let resolved = ResolvedSessionSettings.resolve(

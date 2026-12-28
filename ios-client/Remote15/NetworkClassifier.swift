@@ -2,6 +2,9 @@ import Foundation
 #if canImport(Darwin)
 import Darwin
 #endif
+#if canImport(Combine)
+import Combine
+#endif
 
 /// Connection route classification determined from iPhone Wi-Fi (en0) subnet
 /// and (post-connect) daemon-reported wlan LAN IPv4 addresses.
@@ -171,6 +174,268 @@ struct LocalIPv4Interface: Equatable {
     }
 }
 
+/// Cache status for homepage / pre-connect same-LAN evaluation.
+enum LanCacheStatus: String, Codable, Equatable {
+    case cacheHit = "cache_hit"
+    case cacheInvalidated = "cache_invalidated"
+    case noCache = "no_cache"
+}
+
+/// Persisted per-host daemon LAN IPv4 list and authoritative verdict from the last successful connection.
+struct HostLanCacheEntry: Codable, Equatable {
+    let host: String
+    let daemonLanIps: [String]
+    let lastRoute: NetworkRoute
+    let updatedAt: Date
+
+    init(host: String, daemonLanIps: [String], lastRoute: NetworkRoute, updatedAt: Date = Date()) {
+        self.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.daemonLanIps = daemonLanIps
+        self.lastRoute = lastRoute
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Persistent per-host cache of daemon LAN IPv4 addresses and last real same-LAN verdict.
+/// Stored in UserDefaults across app launches so homepage pre-judgment reflects same-LAN
+/// immediately when reconnecting via Tailscale/hostname on the same Wi-Fi subnet.
+#if canImport(Combine)
+final class HostLanCacheStore: ObservableObject {
+    static let defaultStorageKey = "remote15.hostLanCache.v1"
+    static let defaultMaxEntries = 32
+    static let shared = HostLanCacheStore()
+
+    @Published private(set) var entries: [String: HostLanCacheEntry]
+
+    private let lock = NSLock()
+    private var backing: [String: HostLanCacheEntry]
+    private let defaults: UserDefaults
+    private let storageKey: String
+    private let maxEntries: Int
+
+    init(
+        defaults: UserDefaults = .standard,
+        storageKey: String = defaultStorageKey,
+        maxEntries: Int = defaultMaxEntries
+    ) {
+        self.defaults = defaults
+        self.storageKey = storageKey
+        self.maxEntries = max(1, maxEntries)
+        let loaded = Self.loadFromDefaults(defaults: defaults, storageKey: storageKey)
+        self.backing = loaded
+        self.entries = loaded
+    }
+
+    static func normalizeHostKey(_ host: String) -> String {
+        host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    func entry(for host: String) -> HostLanCacheEntry? {
+        let key = Self.normalizeHostKey(host)
+        guard !key.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return backing[key]
+    }
+
+    @discardableResult
+    func update(
+        host: String,
+        daemonLanIps: [String],
+        route: NetworkRoute,
+        updatedAt: Date = Date()
+    ) -> HostLanCacheEntry? {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = Self.normalizeHostKey(trimmedHost)
+        guard !key.isEmpty else { return nil }
+
+        let sanitizedIps = NetworkClassifier.filterValidPrivateLanIps(daemonLanIps)
+        let entry = HostLanCacheEntry(
+            host: trimmedHost,
+            daemonLanIps: sanitizedIps,
+            lastRoute: route,
+            updatedAt: updatedAt
+        )
+
+        let snapshot: [String: HostLanCacheEntry] = {
+            lock.lock()
+            defer { lock.unlock() }
+            backing[key] = entry
+            if backing.count > maxEntries {
+                let sortedKeys = backing.sorted { $0.value.updatedAt > $1.value.updatedAt }.map { $0.key }
+                let keep = Set(sortedKeys.prefix(maxEntries))
+                backing = backing.filter { keep.contains($0.key) }
+            }
+            Self.saveToDefaults(backing, defaults: defaults, storageKey: storageKey)
+            return backing
+        }()
+
+        if Thread.isMainThread {
+            self.entries = snapshot
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.entries = snapshot
+            }
+        }
+        return entry
+    }
+
+    func remove(host: String) {
+        let key = Self.normalizeHostKey(host)
+        guard !key.isEmpty else { return }
+        let snapshot: [String: HostLanCacheEntry] = {
+            lock.lock()
+            defer { lock.unlock() }
+            backing.removeValue(forKey: key)
+            Self.saveToDefaults(backing, defaults: defaults, storageKey: storageKey)
+            return backing
+        }()
+        if Thread.isMainThread {
+            self.entries = snapshot
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.entries = snapshot
+            }
+        }
+    }
+
+    func clearAll() {
+        lock.lock()
+        backing.removeAll()
+        defaults.removeObject(forKey: storageKey)
+        lock.unlock()
+        if Thread.isMainThread {
+            self.entries = [:]
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.entries = [:]
+            }
+        }
+    }
+
+    private static func loadFromDefaults(defaults: UserDefaults, storageKey: String) -> [String: HostLanCacheEntry] {
+        guard let data = defaults.data(forKey: storageKey) else { return [:] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        return (try? decoder.decode([String: HostLanCacheEntry].self, from: data)) ?? [:]
+    }
+
+    private static func saveToDefaults(
+        _ entries: [String: HostLanCacheEntry],
+        defaults: UserDefaults,
+        storageKey: String
+    ) {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        if let data = try? encoder.encode(entries) {
+            defaults.set(data, forKey: storageKey)
+        }
+    }
+}
+#else
+final class HostLanCacheStore {
+    static let defaultStorageKey = "remote15.hostLanCache.v1"
+    static let defaultMaxEntries = 32
+    static let shared = HostLanCacheStore()
+
+    private(set) var entries: [String: HostLanCacheEntry]
+
+    private let lock = NSLock()
+    private let defaults: UserDefaults
+    private let storageKey: String
+    private let maxEntries: Int
+
+    init(
+        defaults: UserDefaults = .standard,
+        storageKey: String = defaultStorageKey,
+        maxEntries: Int = defaultMaxEntries
+    ) {
+        self.defaults = defaults
+        self.storageKey = storageKey
+        self.maxEntries = max(1, maxEntries)
+        self.entries = Self.loadFromDefaults(defaults: defaults, storageKey: storageKey)
+    }
+
+    static func normalizeHostKey(_ host: String) -> String {
+        host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    func entry(for host: String) -> HostLanCacheEntry? {
+        let key = Self.normalizeHostKey(host)
+        guard !key.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[key]
+    }
+
+    @discardableResult
+    func update(
+        host: String,
+        daemonLanIps: [String],
+        route: NetworkRoute,
+        updatedAt: Date = Date()
+    ) -> HostLanCacheEntry? {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = Self.normalizeHostKey(trimmedHost)
+        guard !key.isEmpty else { return nil }
+
+        let sanitizedIps = NetworkClassifier.filterValidPrivateLanIps(daemonLanIps)
+        let entry = HostLanCacheEntry(
+            host: trimmedHost,
+            daemonLanIps: sanitizedIps,
+            lastRoute: route,
+            updatedAt: updatedAt
+        )
+
+        lock.lock()
+        entries[key] = entry
+        if entries.count > maxEntries {
+            let sortedKeys = entries.sorted { $0.value.updatedAt > $1.value.updatedAt }.map { $0.key }
+            let keep = Set(sortedKeys.prefix(maxEntries))
+            entries = entries.filter { keep.contains($0.key) }
+        }
+        Self.saveToDefaults(entries, defaults: defaults, storageKey: storageKey)
+        lock.unlock()
+        return entry
+    }
+
+    func remove(host: String) {
+        let key = Self.normalizeHostKey(host)
+        guard !key.isEmpty else { return }
+        lock.lock()
+        entries.removeValue(forKey: key)
+        Self.saveToDefaults(entries, defaults: defaults, storageKey: storageKey)
+        lock.unlock()
+    }
+
+    func clearAll() {
+        lock.lock()
+        entries.removeAll()
+        defaults.removeObject(forKey: storageKey)
+        lock.unlock()
+    }
+
+    private static func loadFromDefaults(defaults: UserDefaults, storageKey: String) -> [String: HostLanCacheEntry] {
+        guard let data = defaults.data(forKey: storageKey) else { return [:] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        return (try? decoder.decode([String: HostLanCacheEntry].self, from: data)) ?? [:]
+    }
+
+    private static func saveToDefaults(
+        _ entries: [String: HostLanCacheEntry],
+        defaults: UserDefaults,
+        storageKey: String
+    ) {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        if let data = try? encoder.encode(entries) {
+            defaults.set(data, forKey: storageKey)
+        }
+    }
+}
+#endif
+
 /// Detailed result of preliminary or post-connect route detection, suitable for UI and diagnostic logs.
 struct RouteEvaluation: Equatable {
     let route: NetworkRoute
@@ -181,12 +446,43 @@ struct RouteEvaluation: Equatable {
     let matchedDaemonLanIp: String?
     let steps: [String]
     let summary: String
+    let cacheStatus: LanCacheStatus?
+    let cacheDiagnosticMessage: String?
+
+    init(
+        route: NetworkRoute,
+        isPreliminary: Bool,
+        dialedHost: String,
+        localWifi: LocalIPv4Interface?,
+        daemonLanIps: [String],
+        matchedDaemonLanIp: String?,
+        steps: [String],
+        summary: String,
+        cacheStatus: LanCacheStatus? = nil,
+        cacheDiagnosticMessage: String? = nil
+    ) {
+        self.route = route
+        self.isPreliminary = isPreliminary
+        self.dialedHost = dialedHost
+        self.localWifi = localWifi
+        self.daemonLanIps = daemonLanIps
+        self.matchedDaemonLanIp = matchedDaemonLanIp
+        self.steps = steps
+        self.summary = summary
+        self.cacheStatus = cacheStatus
+        self.cacheDiagnosticMessage = cacheDiagnosticMessage
+    }
 }
 
 /// Pure, testable same-LAN subnet classifier and iOS en0 Wi-Fi interface reader.
 ///
 /// Decision rules:
 /// Pre-connect (preliminary):
+///   0. If a cached `HostLanCacheEntry` exists for this host, recompute cached daemon RFC1918 LAN IPs
+///      against current `en0` Wi-Fi subnet first:
+///      - If any cached daemon LAN IP is in current `en0` subnet -> `.sameLan` (`cache_hit`).
+///      - If `en0` subnet changed or Wi-Fi is unavailable so no cached IP matches -> `cache_invalidated`,
+///        fall back to standard preliminary rules below.
 ///   1. Local Wi-Fi (en0) must have a valid IPv4 + contiguous netmask; if nil -> `.remote`.
 ///   2. Dialed host is strict RFC1918 IPv4 in same subnet as en0 -> `.sameLan`;
 ///      Tailscale 100.x, different-subnet private IP, public IP, loopback, hostname -> `.remote` (preliminary).
@@ -202,12 +498,129 @@ struct RouteEvaluation: Equatable {
 ///   5. If daemon reported NO LAN IPs (e.g. legacy server), fall back to comparing `dialedHost`
 ///      against iPhone `en0` subnet (different subnet or non-RFC1918 -> `.remote`).
 enum NetworkClassifier {
-    static func classify(targetHost: String, localWifi: LocalIPv4Interface?) -> NetworkRoute {
-        evaluatePreliminary(dialedHost: targetHost, localWifi: localWifi).route
+    static func filterValidPrivateLanIps(_ rawIps: [String]) -> [String] {
+        var result: [String] = []
+        for raw in rawIps {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !result.contains(trimmed),
+                  let parsed = parseIPv4(trimmed),
+                  !isTailscaleOrCGNAT(parsed),
+                  !isLoopback(parsed),
+                  isPrivateRFC1918(parsed) else {
+                continue
+            }
+            result.append(trimmed)
+        }
+        return result
     }
 
-    static func evaluatePreliminary(dialedHost: String, localWifi: LocalIPv4Interface?) -> RouteEvaluation {
+    static func classify(
+        targetHost: String,
+        localWifi: LocalIPv4Interface?,
+        cachedEntry: HostLanCacheEntry? = nil
+    ) -> NetworkRoute {
+        evaluatePreliminary(dialedHost: targetHost, localWifi: localWifi, cachedEntry: cachedEntry).route
+    }
+
+    static func evaluatePreliminary(
+        dialedHost: String,
+        localWifi: LocalIPv4Interface?,
+        cachedEntry: HostLanCacheEntry? = nil
+    ) -> RouteEvaluation {
         let trimmed = dialedHost.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let cache = cachedEntry {
+            let validCachedIps = filterValidPrivateLanIps(cache.daemonLanIps)
+
+            if let wifi = localWifi,
+               let wifiIP = parseIPv4(wifi.ip.trimmingCharacters(in: .whitespacesAndNewlines)),
+               let mask = parseIPv4(wifi.netmask.trimmingCharacters(in: .whitespacesAndNewlines)),
+               isValidNetmask(mask) {
+                let wifiSubnet = wifiIP & mask
+                for ipStr in validCachedIps {
+                    if let parsedIp = parseIPv4(ipStr), (parsedIp & mask) == wifiSubnet {
+                        let diagMsg = "Homepage pre-judgment [cache_hit]: cached daemon LAN IP matches current en0 subnet (cachedCount=\(validCachedIps.count), lastRoute=\(cache.lastRoute.rawValue)) -> verdict=\(NetworkRoute.sameLan.label)"
+                        let steps = [
+                            "stage=preliminary, cache=cache_hit, cachedCount=\(validCachedIps.count), lastRoute=\(cache.lastRoute.rawValue) -> preliminary sameLan"
+                        ]
+                        return RouteEvaluation(
+                            route: .sameLan,
+                            isPreliminary: true,
+                            dialedHost: trimmed,
+                            localWifi: wifi,
+                            daemonLanIps: validCachedIps,
+                            matchedDaemonLanIp: ipStr,
+                            steps: steps,
+                            summary: "缓存命中：设备 LAN 与当前 Wi-Fi 同子网 → 同局域网（连接后复核）",
+                            cacheStatus: .cacheHit,
+                            cacheDiagnosticMessage: diagMsg
+                        )
+                    }
+                }
+
+                // Cache exists, en0 is valid, but no cached daemon LAN IP matches current en0 subnet -> invalidated
+                let fallback = evaluatePreliminaryWithoutCache(dialedHost: trimmed, localWifi: localWifi)
+                let reason = validCachedIps.isEmpty ? "no valid cached LAN IP" : "en0 subnet changed"
+                let diagMsg = "Homepage pre-judgment [cache_invalidated (subnet changed)]: \(reason) (cachedCount=\(validCachedIps.count), lastRoute=\(cache.lastRoute.rawValue)) -> fallback verdict=\(fallback.route.label)"
+                let steps = [
+                    "cache_invalidated (subnet changed): \(reason) (cachedCount=\(validCachedIps.count)); falling back to standard preliminary"
+                ] + fallback.steps
+                let summary = (fallback.route == .remote && !validCachedIps.isEmpty)
+                    ? "Wi-Fi 子网已变化，缓存失效 → 预判远程（连接后复核）"
+                    : fallback.summary
+                return RouteEvaluation(
+                    route: fallback.route,
+                    isPreliminary: true,
+                    dialedHost: fallback.dialedHost,
+                    localWifi: fallback.localWifi,
+                    daemonLanIps: [],
+                    matchedDaemonLanIp: nil,
+                    steps: steps,
+                    summary: summary,
+                    cacheStatus: .cacheInvalidated,
+                    cacheDiagnosticMessage: diagMsg
+                )
+            } else {
+                // Cache exists, but en0 Wi-Fi is unavailable or invalid -> invalidated
+                let fallback = evaluatePreliminaryWithoutCache(dialedHost: trimmed, localWifi: localWifi)
+                let diagMsg = "Homepage pre-judgment [cache_invalidated (subnet changed)]: en0 Wi-Fi unavailable (cachedCount=\(validCachedIps.count), lastRoute=\(cache.lastRoute.rawValue)) -> fallback verdict=\(fallback.route.label)"
+                let steps = [
+                    "cache_invalidated (subnet changed): en0 Wi-Fi unavailable (cachedCount=\(validCachedIps.count)); falling back to standard preliminary"
+                ] + fallback.steps
+                return RouteEvaluation(
+                    route: fallback.route,
+                    isPreliminary: true,
+                    dialedHost: fallback.dialedHost,
+                    localWifi: fallback.localWifi,
+                    daemonLanIps: [],
+                    matchedDaemonLanIp: nil,
+                    steps: steps,
+                    summary: "未连 Wi-Fi，缓存失效 → 预判远程",
+                    cacheStatus: .cacheInvalidated,
+                    cacheDiagnosticMessage: diagMsg
+                )
+            }
+        }
+
+        // No cache for this host -> standard preliminary behavior unchanged
+        let fallback = evaluatePreliminaryWithoutCache(dialedHost: trimmed, localWifi: localWifi)
+        let diagMsg = "Homepage pre-judgment [no_cache]: no cached daemon LAN info for host (wifiAvailable=\(localWifi != nil)) -> verdict=\(fallback.route.label)"
+        return RouteEvaluation(
+            route: fallback.route,
+            isPreliminary: true,
+            dialedHost: fallback.dialedHost,
+            localWifi: fallback.localWifi,
+            daemonLanIps: fallback.daemonLanIps,
+            matchedDaemonLanIp: fallback.matchedDaemonLanIp,
+            steps: ["no_cache: no cached daemon LAN info; using standard preliminary"] + fallback.steps,
+            summary: fallback.summary,
+            cacheStatus: .noCache,
+            cacheDiagnosticMessage: diagMsg
+        )
+    }
+
+    private static func evaluatePreliminaryWithoutCache(dialedHost trimmed: String, localWifi: LocalIPv4Interface?) -> RouteEvaluation {
         var steps: [String] = []
         steps.append("stage=preliminary, dialed=\(trimmed.isEmpty ? "<empty>" : trimmed), en0=\(localWifi?.displayText ?? "none")")
 

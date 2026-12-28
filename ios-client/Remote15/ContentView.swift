@@ -37,6 +37,7 @@ struct ContentView: View {
     @StateObject private var connection = ConnectionManager()
     @StateObject private var historyStore = ConnectionHistoryStore()
     @StateObject private var wifiMonitor = WifiInterfaceMonitor()
+    @ObservedObject private var lanCache = HostLanCacheStore.shared
 
     @State private var host: String = ConnectionPreferences.loadHost()
     @State private var portText: String = ConnectionPreferences.loadPort()
@@ -47,13 +48,36 @@ struct ContentView: View {
     @State private var showToken = false
     @State private var showingRemote = false
     @State private var showingDiagnosticLog = false
+    @State private var lastLoggedHomepageKey: String = ""
 
     private var parsedPort: UInt16? {
         UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    private var currentRouteEvaluation: RouteEvaluation {
+        NetworkClassifier.evaluatePreliminary(
+            dialedHost: host,
+            localWifi: wifiMonitor.wifiInterface,
+            cachedEntry: lanCache.entry(for: host)
+        )
+    }
+
     private var currentRoute: NetworkRoute {
-        NetworkClassifier.classify(targetHost: host, localWifi: wifiMonitor.wifiInterface)
+        currentRouteEvaluation.route
+    }
+
+    private var homepageRouteSubtitle: String {
+        guard wifiMonitor.wifiInterface != nil else {
+            return "未连 Wi-Fi"
+        }
+        switch currentRouteEvaluation.cacheStatus {
+        case .cacheHit:
+            return "上次连接缓存命中 · 同子网"
+        case .cacheInvalidated:
+            return currentRoute == .sameLan ? "Wi-Fi 同子网" : "Wi-Fi 子网已变 · 连接后复核"
+        case .noCache, .none:
+            return currentRoute == .sameLan ? "Wi-Fi 同子网" : "连接后按设备 LAN IP 复核"
+        }
     }
 
     private var resolvedQuality: RemoteProtocol.VideoQuality {
@@ -168,15 +192,31 @@ struct ContentView: View {
             wifiMonitor.refresh()
             reloadPreferences(for: currentRoute)
             bindAuthHistoryCallback()
+            logHomepagePrejudgmentIfNeeded()
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 wifiMonitor.refresh()
+                logHomepagePrejudgmentIfNeeded()
             }
         }
         .onChange(of: currentRoute) { newRoute in
             // Load the independent preference bucket for this route without ever overwriting stored choices
             reloadPreferences(for: newRoute)
+        }
+        .onChange(of: wifiMonitor.wifiInterface) { _ in
+            reloadPreferences(for: currentRoute)
+            logHomepagePrejudgmentIfNeeded()
+        }
+        .onChange(of: lanCache.entries) { _ in
+            reloadPreferences(for: currentRoute)
+            logHomepagePrejudgmentIfNeeded()
+        }
+        .onChange(of: host) { newHost in
+            let trimmed = newHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            if NetworkClassifier.parseIPv4(trimmed) != nil || lanCache.entry(for: trimmed) != nil {
+                logHomepagePrejudgmentIfNeeded()
+            }
         }
         .fullScreenCover(isPresented: $showingRemote) {
             RemoteControlView(
@@ -209,6 +249,7 @@ struct ContentView: View {
                     showingRemote = false
                     wifiMonitor.refresh()
                     reloadPreferences(for: currentRoute)
+                    logHomepagePrejudgmentIfNeeded()
                 }
             )
         }
@@ -217,8 +258,10 @@ struct ContentView: View {
                 logStore: connection.diagnosticLog,
                 liveWifi: wifiMonitor.wifiInterface,
                 lastDialedHost: connection.lastDialedHost.isEmpty ? host : connection.lastDialedHost,
-                lastDaemonLanIps: connection.lastDaemonLanIps,
-                lastVerdictText: connection.lastRouteEvaluation?.summary ?? "预判：\(currentRoute.label)"
+                lastDaemonLanIps: connection.lastDaemonLanIps.isEmpty
+                    ? (lanCache.entry(for: host)?.daemonLanIps ?? [])
+                    : connection.lastDaemonLanIps,
+                lastVerdictText: connection.lastRouteEvaluation?.summary ?? currentRouteEvaluation.summary
             )
         }
     }
@@ -373,9 +416,7 @@ struct ContentView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(routeColor(for: currentRoute))
                     Spacer()
-                    Text(wifiMonitor.wifiInterface == nil
-                         ? "未连 Wi-Fi"
-                         : (currentRoute == .remote ? "连接后按设备 LAN IP 复核" : "Wi-Fi 同子网"))
+                    Text(homepageRouteSubtitle)
                         .font(.caption2)
                         .foregroundStyle(YueYaoTheme.textSecondary)
                 }
@@ -436,7 +477,7 @@ struct ContentView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text("自动默认：同局域网 = 原画 + 120fps + 有声；远程 = 720p + 60fps + 静音。经 Tailscale 连接但双方在同一 Wi-Fi 时，连上后将自动升级为同局域网；手动选择绝不被覆盖。")
+                Text("自动默认：同局域网 = 原画 + 120fps + 有声；远程 = 720p + 60fps + 静音。经 Tailscale 连接且双方在同一 Wi-Fi 时，连上后自动升级并缓存同局域网判定供首页预判复用；手动选择绝不被覆盖。")
                     .font(.caption2)
                     .foregroundStyle(YueYaoTheme.textSecondary)
             }
@@ -485,13 +526,17 @@ struct ContentView: View {
     }
 
     private func historyRowCard(_ entry: ConnectionHistoryEntry) -> some View {
-        let entryRoute = entry.route(localWifi: wifiMonitor.wifiInterface)
+        let entryRoute = entry.route(
+            localWifi: wifiMonitor.wifiInterface,
+            cachedEntry: lanCache.entry(for: entry.host)
+        )
         return HStack(spacing: 12) {
             Button {
                 YueYaoHaptics.light()
                 host = entry.host
                 portText = String(entry.port)
                 reloadPreferences(for: entryRoute)
+                logHomepagePrejudgmentIfNeeded()
             } label: {
                 HStack(spacing: 12) {
                     Circle()
@@ -611,9 +656,30 @@ struct ContentView: View {
         }
     }
 
+    private func logHomepagePrejudgmentIfNeeded() {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let eval = currentRouteEvaluation
+        let wifiKey: String
+        if let wifi = wifiMonitor.wifiInterface,
+           let ip = NetworkClassifier.parseIPv4(wifi.ip),
+           let mask = NetworkClassifier.parseIPv4(wifi.netmask),
+           NetworkClassifier.isValidNetmask(mask) {
+            wifiKey = "\(ip & mask)/\(mask)"
+        } else {
+            wifiKey = "none"
+        }
+        let dedupKey = "\(trimmed.lowercased())|\(wifiKey)|\(eval.cacheStatus?.rawValue ?? "none")|\(eval.route.rawValue)"
+        guard dedupKey != lastLoggedHomepageKey else { return }
+        lastLoggedHomepageKey = dedupKey
+        if let msg = eval.cacheDiagnosticMessage {
+            connection.diagnosticLog.log(.detect, msg)
+        }
+    }
+
     /// Unified session entry point used by both the main Connect button and history-entry quick-connect.
-    /// Always classifies at connect time from the FINAL target address + fresh `en0` Wi-Fi interface,
-    /// then resolves per-route preferences without ever overwriting saved manual choices.
+    /// Always classifies at connect time from the FINAL target address + fresh `en0` Wi-Fi interface
+    /// + per-host cached daemon LAN info, then resolves per-route preferences without overwriting manual choices.
     private func startSession(targetHost: String? = nil, targetPort: UInt16? = nil) {
         let cleanHost = (targetHost ?? host).trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -621,7 +687,12 @@ struct ContentView: View {
         guard !cleanHost.isEmpty, !cleanToken.isEmpty, port > 0 else { return }
 
         let freshWifi = NetworkClassifier.currentWifiInterface()
-        let finalRoute = NetworkClassifier.classify(targetHost: cleanHost, localWifi: freshWifi)
+        let cachedEntry = lanCache.entry(for: cleanHost)
+        let finalRoute = NetworkClassifier.classify(
+            targetHost: cleanHost,
+            localWifi: freshWifi,
+            cachedEntry: cachedEntry
+        )
 
         let qPref = ConnectionPreferences.loadQualityPreference(for: finalRoute)
         let fPref = ConnectionPreferences.loadFpsPreference(for: finalRoute)

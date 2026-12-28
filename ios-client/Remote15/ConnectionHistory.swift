@@ -22,9 +22,10 @@ struct ConnectionHistoryEntry: Codable, Identifiable, Equatable {
         Self.classifyTag(host: host)
     }
 
-    /// Computes live route classification (同局域网 / 远程) against the current Wi-Fi interface.
-    func route(localWifi: LocalIPv4Interface?) -> NetworkRoute {
-        NetworkClassifier.classify(targetHost: host, localWifi: localWifi)
+    /// Computes live route classification (同局域网 / 远程) against the current Wi-Fi interface,
+    /// incorporating cached daemon LAN info from the last successful connection when available.
+    func route(localWifi: LocalIPv4Interface?, cachedEntry: HostLanCacheEntry? = nil) -> NetworkRoute {
+        NetworkClassifier.classify(targetHost: host, localWifi: localWifi, cachedEntry: cachedEntry)
     }
 
     static func classifyTag(host: String) -> HostTag {
