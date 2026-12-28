@@ -2,6 +2,30 @@
 
 本文档记录 **月遥 YueYao** 的主要版本变更。版本号遵循语义化版本规范；文档与日志中不包含任何真实 IP 或配对 Token。
 
+## [1.1.0] - 2026-12-28
+
+功能版本更新（iOS `1.1.0 (7)` / 安卓守护端 `1.1.0` / KernelSU 模块 `1.1.0`，`versionCode=7`）：新增 **AltStore / LCSign 官方应用源**、**锁屏连接与机主手动输 PIN 解锁（含 BFU Token 迁移）** 及 **同连接双向断点续传文件传输**，完整保留 v1.0.1 全部高负载流控与心跳稳定性修复。
+
+### 新增功能
+1. **AltStore / SideStore / LiveContainer (LCSign) 官方应用源**：
+   - 新增仓库根目录 [`altstore.json`](altstore.json)（源 URL：`https://raw.githubusercontent.com/mihua17/YueYao/main/altstore.json`），严格按标准源格式填充真实 `bundleIdentifier`（`com.dandan.Remote15`）、`minOSVersion`（`16.0`）、图标、版本历史、Release `YueYao.ipa` 下载地址与精确字节数。
+   - 新增本地与 CI 通用的同步校验脚本 [`tools/sync_altstore.py`](tools/sync_altstore.py)，自动解析 IPA 内 `Info.plist` 与文件字节大小更新 `altstore.json`，支持 `--validate` 结构检查与 `--verify-remote` HTTP `HEAD` 精确字节数核验；CI 工作流仍严格保持仅 `workflow_dispatch` 手动触发并产出预览 `altstore.json` artifact。
+2. **锁屏连接 + 机主手动输 PIN 解锁（绝不绕过锁屏）**：
+   - **安卓守护端**：鉴权通过后在锁屏（Keyguard）状态下持续抓取锁屏画面，若设备处于锁屏息屏休眠（且非伪熄屏）自动唤醒一次以便出帧；`0x04 device-info` 新增 `keyguardShowing`、`interactive`、`lockScreenInputAllowed` 字段并在锁屏/解锁切换时每 500ms 内实时推送状态更新。
+   - **锁屏安全限频与脱敏日志**：新增 `LockScreenRateLimiter` 限制锁屏单指点击与按键注入频率（最小间隔 `220ms`；10s 滑窗最多 `12` 次，超限进入 `5s` 冷却；已放行的上滑手势连续移动不被打断），带时间戳记录 `LOCKSCREEN_CONNECT` / `LOCKSCREEN_INJECT` / `LOCKSCREEN_RATELIMIT` / `LOCKSCREEN_STATE`，**锁屏期间绝不记录触摸坐标或按键码**；文本粘贴、剪贴板与文件传输在锁屏态依然严格拒绝。
+   - **BFU（首次解锁前）KernelSU 模块升级**：新增 `customize.sh` 并更新 `service.sh`，将 Token 迁移至设备加密/未加密 root 专属路径 `/data/adb/remote15/token`（目录 `700`、文件 `600`，`root:root`，绝不打印 Token），安装与开机自动静默迁移旧 `/data/local/tmp/remote15-token` 且兼容旧安装；启动流程不依赖任何 CE 存储（`/sdcard`、`/data/user/0`）。
+   - **iOS 客户端**：锁屏状态允许向支持 `lockScreenInputAllowed` 的 v1.1.0+ 守护端发送触控与唤醒键，顶部展示简洁无遮挡锁屏指引横幅（「向上滑动呼出密码界面并自行输入 PIN 解锁」+「唤醒」按钮），解锁后自动消失。
+3. **单连接双向文件传输（LAN / Tailscale 同连接低优先流控）**：
+   - **协议扩展（协议 v1 向前兼容）**：新增 `0x40`–`0x48` 文件消息（列表请求/响应、Offer、Accept、二进制分片 `0x44`、滑窗进度 ACK、Done、Cancel、Get），默认 `128 KB` 分片（支持 `16–256 KB`）、`4` 分片（`512 KB`）有界在途窗口、双端流式 **SHA-256** 校验与基于 `.yueyao-<sha12>-<name>.part` 的断线**断点续传**。
+   - **低优先级队列零饿死**：复用并扩展 `SessionWriter` 为四级优先级 **P0 控制/心跳 > P1 音频 > P2 视频 > P3 文件分片（有界队列，拥塞/背压自动让路不丢片）**，确保边看高帧率视频边传大文件时心跳与画面不掉线。
+   - **安卓守护端**：惰性读写 `/sdcard/Download/YueYao/`（自动建目录、BFU 安全），严格校验单段文件名与 `getCanonicalPath()` 防目录穿越，默认不覆盖自动编号重命名（`name (1).ext`），并支持列出目录文件（名称/大小/修改时间）。
+   - **iOS 客户端**：新增 `FileTransferManager` 与 `FileTransferView`（控制面板入口 + 传输中悬浮进度条），支持 iOS 系统文件选择器发送到安卓、浏览并下载安卓目录文件、实时进度与 MB/s 速率展示、随时取消以及 SHA-256 校验通过后的系统「保存/分享」面板。
+
+### 兼容性说明
+- 保持协议版本 `v1`（`Protocol.VERSION = 1`）完全向后兼容，完整保留 v1.0.1 会话/心跳稳定性修复及全部历史功能。
+
+---
+
 ## [1.0.1] - 2026-12-28
 
 修复同局域网 **原画 @120 fps + 音频** 高码率会话断连、断线重连卡死在 `Auth OK`（收不到 `device-info`）的问题（iOS `1.0.1 (6)` / 安卓守护端 `1.0.1` / KernelSU 模块 `1.0.1`，`versionCode=6`）。

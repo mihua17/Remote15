@@ -175,7 +175,7 @@ struct ContentView: View {
                     Image(systemName: "lock.shield")
                         .font(.caption)
                         .foregroundStyle(YueYaoTheme.warmGlow.opacity(0.8))
-                    Text("Token 仅存 iOS Keychain；锁屏时拒绝注入，仅在局域网或 Tailscale 内网使用。")
+                    Text("Token 仅存 iOS Keychain；锁屏支持手动输 PIN 解锁（不绕过锁屏、不记录 PIN），仅在局域网或 Tailscale 内网使用。")
                         .font(.caption)
                         .foregroundStyle(YueYaoTheme.textSecondary)
                 }
@@ -221,6 +221,7 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $showingRemote) {
             RemoteControlView(
                 connection: connection,
+                fileTransfer: connection.fileTransfer,
                 onManualQualitySelected: { quality in
                     let route = connection.activeRoute
                     let pref = RemoteProtocol.QualityPreference.from(quality: quality)

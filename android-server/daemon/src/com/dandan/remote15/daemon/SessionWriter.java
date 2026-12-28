@@ -13,9 +13,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * Dedicated non-blocking priority socket writer for a single Remote15 session.
  *
  * Guarantees:
- * - Strict 3-lane priority: Control/Heartbeat (P0) > Audio (P1) > Video (P2).
+ * - Strict 4-lane priority: Control/Heartbeat (P0) > Audio (P1) > Video (P2) > File Chunks (P3).
  * - Producers (encoder, audio, read loop) NEVER block on socket I/O; enqueue is O(1) in-memory.
- * - Bounded video queue (max 4 frames / 512 KB). Under socket write backpressure OR end-to-end
+ * - Bounded file chunk queue (P3) applies backpressure ONLY to the background file-transfer thread
+ *   and yields whenever higher-priority lanes have frames or congestion/backpressure is active.
+ * - Bounded video queue. Under socket write backpressure OR end-to-end
  *   congestion (e.g. Tailscale userspace loopback queue), drops non-keyframes cleanly until the
  *   next IDR keyframe and requests a recovery keyframe once backpressure clears.
  * - Exact write-stall timeout (dead-client detection) via NIO Selector OP_WRITE so a half-open
@@ -32,6 +34,7 @@ public final class SessionWriter {
     public static final int DEFAULT_MAX_AUDIO_QUEUE = 16;
     public static final int DEFAULT_MAX_VIDEO_FRAMES = 16;
     public static final int DEFAULT_MAX_VIDEO_BYTES = 1024 * 1024;
+    public static final int DEFAULT_MAX_FILE_QUEUE = 4;
     public static final long DEFAULT_WRITE_STALL_TIMEOUT_MS = 8_000L;
     private static final long WRITE_BACKPRESSURE_STALL_MS = 250L;
     private static final long BACKPRESSURE_WRITE_THRESHOLD_MS = 250L;
@@ -56,12 +59,14 @@ public final class SessionWriter {
     private final int maxAudioQueue;
     private final int maxVideoFrames;
     private final int maxVideoBytes;
+    private final int maxFileQueue;
     private final long writeStallTimeoutMs;
 
     private final Object queueLock = new Object();
     private final ArrayDeque<ByteBuffer> controlQueue = new ArrayDeque<>();
     private final ArrayDeque<ByteBuffer> audioQueue = new ArrayDeque<>();
     private final ArrayDeque<VideoItem> videoQueue = new ArrayDeque<>();
+    private final ArrayDeque<ByteBuffer> fileQueue = new ArrayDeque<>();
     private int videoQueueBytes = 0;
     private boolean droppingUntilKeyframe = false;
     private boolean needRecoveryKeyframe = false;
@@ -78,6 +83,7 @@ public final class SessionWriter {
     private final AtomicLong sentVideoFrames = new AtomicLong(0);
     private final AtomicLong sentAudioFrames = new AtomicLong(0);
     private final AtomicLong sentControlFrames = new AtomicLong(0);
+    private final AtomicLong sentFileChunks = new AtomicLong(0);
     private final AtomicLong sentBytes = new AtomicLong(0);
 
     private volatile Selector writeSelector;
@@ -106,6 +112,30 @@ public final class SessionWriter {
             int maxVideoBytes,
             long writeStallTimeoutMs
     ) {
+        this(
+                channel,
+                peer,
+                callbacks,
+                maxControlQueue,
+                maxAudioQueue,
+                maxVideoFrames,
+                maxVideoBytes,
+                DEFAULT_MAX_FILE_QUEUE,
+                writeStallTimeoutMs
+        );
+    }
+
+    public SessionWriter(
+            SocketChannel channel,
+            String peer,
+            Callbacks callbacks,
+            int maxControlQueue,
+            int maxAudioQueue,
+            int maxVideoFrames,
+            int maxVideoBytes,
+            int maxFileQueue,
+            long writeStallTimeoutMs
+    ) {
         this.channel = channel;
         this.peer = peer;
         this.callbacks = callbacks;
@@ -113,6 +143,7 @@ public final class SessionWriter {
         this.maxAudioQueue = Math.max(2, maxAudioQueue);
         this.maxVideoFrames = Math.max(1, maxVideoFrames);
         this.maxVideoBytes = Math.max(64 * 1024, maxVideoBytes);
+        this.maxFileQueue = Math.max(1, maxFileQueue);
         this.writeStallTimeoutMs = Math.max(1000L, writeStallTimeoutMs);
         this.writerThread = new Thread(this::writeLoop, "remote15-writer-" + peer);
     }
@@ -143,6 +174,16 @@ public final class SessionWriter {
 
     public long getSentControlFrames() {
         return sentControlFrames.get();
+    }
+
+    public long getSentFileChunks() {
+        return sentFileChunks.get();
+    }
+
+    public int getFileQueueLength() {
+        synchronized (queueLock) {
+            return fileQueue.size();
+        }
     }
 
     /**
@@ -199,6 +240,9 @@ public final class SessionWriter {
                 needRecoveryKeyframe = true;
             } else if (droppingUntilKeyframe && !writeBackpressured) {
                 requestKf = shouldRequestRecoveryKeyframeLocked(System.currentTimeMillis());
+            }
+            if (!congested) {
+                queueLock.notifyAll();
             }
         }
         if (requestKf && callbacks != null) {
@@ -332,6 +376,46 @@ public final class SessionWriter {
         }
     }
 
+    /**
+     * Enqueues a P3 lowest-priority file chunk packet (never dropped; blocks only the
+     * dedicated background file-sender thread up to timeoutMs when the bounded queue is full).
+     */
+    public boolean enqueueFileChunk(ByteBuffer packet, long timeoutMs) {
+        if (closed.get() || packet == null) {
+            return false;
+        }
+        long deadline = System.currentTimeMillis() + Math.max(1L, timeoutMs);
+        synchronized (queueLock) {
+            while (!closed.get() && fileQueue.size() >= maxFileQueue) {
+                long rem = deadline - System.currentTimeMillis();
+                if (rem <= 0L) {
+                    return false;
+                }
+                try {
+                    queueLock.wait(Math.min(rem, 50L));
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            if (closed.get()) {
+                return false;
+            }
+            fileQueue.addLast(packet);
+            queueLock.notifyAll();
+            return true;
+        }
+    }
+
+    public void clearFileQueue() {
+        synchronized (queueLock) {
+            if (!fileQueue.isEmpty()) {
+                fileQueue.clear();
+                queueLock.notifyAll();
+            }
+        }
+    }
+
     public void close() {
         if (!closed.compareAndSet(false, true)) {
             return;
@@ -340,6 +424,7 @@ public final class SessionWriter {
             controlQueue.clear();
             audioQueue.clear();
             videoQueue.clear();
+            fileQueue.clear();
             videoQueueBytes = 0;
             queueLock.notifyAll();
         }
@@ -377,28 +462,42 @@ public final class SessionWriter {
 
             while (!closed.get()) {
                 ByteBuffer nextPacket = null;
-                int lane = -1; // 0=control, 1=audio, 2=video
+                int lane = -1; // 0=control, 1=audio, 2=video, 3=file
                 synchronized (queueLock) {
-                    while (!closed.get()
-                            && controlQueue.isEmpty()
-                            && audioQueue.isEmpty()
-                            && videoQueue.isEmpty()) {
-                        queueLock.wait(250);
+                    while (!closed.get()) {
+                        if (!controlQueue.isEmpty()) {
+                            nextPacket = controlQueue.pollFirst();
+                            lane = 0;
+                            break;
+                        }
+                        if (!audioQueue.isEmpty()) {
+                            nextPacket = audioQueue.pollFirst();
+                            lane = 1;
+                            break;
+                        }
+                        if (!videoQueue.isEmpty()) {
+                            VideoItem vi = videoQueue.pollFirst();
+                            videoQueueBytes = Math.max(0, videoQueueBytes - vi.bytes);
+                            nextPacket = vi.packet;
+                            lane = 2;
+                            break;
+                        }
+                        if (!fileQueue.isEmpty()) {
+                            long now = System.currentTimeMillis();
+                            if (writeBackpressured && (now - lastBackpressureMs) >= 350L) {
+                                writeBackpressured = false;
+                            }
+                            if (!writeBackpressured && !externalCongested) {
+                                nextPacket = fileQueue.pollFirst();
+                                lane = 3;
+                                queueLock.notifyAll();
+                                break;
+                            }
+                        }
+                        queueLock.wait(100);
                     }
                     if (closed.get()) {
                         break;
-                    }
-                    if (!controlQueue.isEmpty()) {
-                        nextPacket = controlQueue.pollFirst();
-                        lane = 0;
-                    } else if (!audioQueue.isEmpty()) {
-                        nextPacket = audioQueue.pollFirst();
-                        lane = 1;
-                    } else if (!videoQueue.isEmpty()) {
-                        VideoItem vi = videoQueue.pollFirst();
-                        videoQueueBytes = Math.max(0, videoQueueBytes - vi.bytes);
-                        nextPacket = vi.packet;
-                        lane = 2;
                     }
                 }
                 if (nextPacket == null) {
@@ -422,6 +521,8 @@ public final class SessionWriter {
                     sentAudioFrames.incrementAndGet();
                 } else if (lane == 2) {
                     sentVideoFrames.incrementAndGet();
+                } else if (lane == 3) {
+                    sentFileChunks.incrementAndGet();
                 }
 
                 updateBackpressureStateAfterWrite(lane, bytesToWrite, hitBackpressure, elapsedMs);
@@ -533,7 +634,7 @@ public final class SessionWriter {
                 droppingUntilKeyframe = true;
                 needRecoveryKeyframe = true;
             } else {
-                boolean substantialWrite = (lane == 2) || (bytesWritten >= 4096);
+                boolean substantialWrite = (lane == 2 || lane == 3) || (bytesWritten >= 4096);
                 boolean cooldownElapsed = (now - lastBackpressureMs) >= 350L;
                 if (writeBackpressured && (substantialWrite || cooldownElapsed)) {
                     writeBackpressured = false;
@@ -563,6 +664,7 @@ public final class SessionWriter {
                 controlQueue.clear();
                 audioQueue.clear();
                 videoQueue.clear();
+                fileQueue.clear();
                 videoQueueBytes = 0;
                 queueLock.notifyAll();
             }

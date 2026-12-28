@@ -46,6 +46,8 @@ public final class DeviceState {
         public final int height;
         public final int rotation;
         public final boolean locked;
+        public final boolean keyguardShowing;
+        public final boolean interactive;
         public final String lanIp;
         public final int lanPrefixLen;
         public final List<String> lanIps;
@@ -57,6 +59,7 @@ public final class DeviceState {
                 int height,
                 int rotation,
                 boolean locked,
+                boolean interactive,
                 String lanIp,
                 int lanPrefixLen,
                 List<String> lanIps,
@@ -67,6 +70,8 @@ public final class DeviceState {
             this.height = height;
             this.rotation = rotation;
             this.locked = locked;
+            this.keyguardShowing = locked;
+            this.interactive = interactive;
             this.lanIp = lanIp;
             this.lanPrefixLen = lanPrefixLen;
             this.lanIps = lanIps != null ? Collections.unmodifiableList(new ArrayList<>(lanIps)) : Collections.emptyList();
@@ -84,6 +89,11 @@ public final class DeviceState {
             obj.put("height", height);
             obj.put("rotation", rotation);
             obj.put("locked", locked);
+            obj.put("keyguardShowing", keyguardShowing);
+            obj.put("interactive", interactive);
+            obj.put("lockScreenInputAllowed", true);
+            obj.put("fileTransferSupported", true);
+            obj.put("daemonVersion", Remote15Daemon.VERSION);
             // Backward-compatible primary LAN IPv4 + prefixLen
             if (lanIp != null && !lanIp.isEmpty()) {
                 obj.put("lanIp", lanIp);
@@ -124,6 +134,8 @@ public final class DeviceState {
     private final Method getDisplayInfoMethod;
     private final Object windowManager;
     private final Method isKeyguardLockedMethod;
+    private final Object powerManager;
+    private final Method isInteractiveMethod;
 
     public DeviceState() {
         Object dmg = null;
@@ -156,6 +168,24 @@ public final class DeviceState {
         }
         this.windowManager = wm;
         this.isKeyguardLockedMethod = kg;
+
+        Object pm = null;
+        Method inter = null;
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            Method getService = smClass.getDeclaredMethod("getService", String.class);
+            IBinder binder = (IBinder) getService.invoke(null, "power");
+            if (binder != null) {
+                Class<?> stubClass = Class.forName("android.os.IPowerManager$Stub");
+                Method asInterface = stubClass.getDeclaredMethod("asInterface", IBinder.class);
+                pm = asInterface.invoke(null, binder);
+                inter = pm.getClass().getMethod("isInteractive");
+            }
+        } catch (Throwable t) {
+            Remote15Daemon.log("WARN: IPowerManager init failed: " + t);
+        }
+        this.powerManager = pm;
+        this.isInteractiveMethod = inter;
     }
 
     public boolean isKeyguardLocked() {
@@ -168,6 +198,18 @@ public final class DeviceState {
         } catch (Throwable t) {
             Remote15Daemon.log("WARN: isKeyguardLocked call failed: " + t);
             return false;
+        }
+    }
+
+    public boolean isInteractive() {
+        if (powerManager == null || isInteractiveMethod == null) {
+            return true;
+        }
+        try {
+            Object res = isInteractiveMethod.invoke(powerManager);
+            return Boolean.TRUE.equals(res);
+        } catch (Throwable t) {
+            return true;
         }
     }
 
@@ -220,7 +262,7 @@ public final class DeviceState {
             ipStrings.add(la.ip);
         }
         return new DisplayInfoSnapshot(
-                model, width, height, rotation, isKeyguardLocked(),
+                model, width, height, rotation, isKeyguardLocked(), isInteractive(),
                 primaryIp, primaryPrefix, ipStrings, refreshRate
         );
     }

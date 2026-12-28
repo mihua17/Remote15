@@ -11,9 +11,11 @@ import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -22,7 +24,14 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Injects multi-touch MotionEvents, KeyEvents, and atomic whole-string UTF-8 text commit
  * via InputManagerGlobal.injectInputEvent + IClipboard paste.
- * Refuses injection when device is locked (protocol safety rule).
+ *
+ * Lock-screen security model (v1.1.0+):
+ * - NEVER bypasses lock screen.
+ * - While keyguard is showing, allows authenticated owner to perform swipe-up and PIN-pad taps
+ *   or key events (single-finger touch & key events) under strict rate-limiting (min interval +
+ *   burst cooldown via LockScreenRateLimiter).
+ * - NEVER logs tap coordinates or keycodes while keyguard is showing (prevents leaking PIN).
+ * - Still strictly refuses clipboard/text paste injection (0x22) while keyguard is showing.
  */
 public final class InputInjector {
     private static final int INJECT_INPUT_EVENT_MODE_ASYNC = 0;
@@ -32,9 +41,13 @@ public final class InputInjector {
     private final Object inputManager;
     private final Method injectMethod;
     private final Method setDisplayIdMethod;
+    private final LockScreenRateLimiter lockScreenRateLimiter = new LockScreenRateLimiter();
 
     private final LinkedHashMap<Integer, float[]> activePointers = new LinkedHashMap<>();
     private final Map<Integer, Long> keyDownTimes = new HashMap<>();
+    private final Set<Integer> admittedLockedKeys = new HashSet<>();
+    private boolean wasLocked = false;
+    private boolean lockGestureAdmitted = false;
     private long touchDownTime = 0L;
     private long gestureMoveCount = 0L;
     private int gestureMaxPointers = 0;
@@ -94,9 +107,30 @@ public final class InputInjector {
         injectTouch(action, pointerId, Math.max(0f, x), Math.max(0f, y));
     }
 
+    public synchronized void onDeviceUnlocked() {
+        wasLocked = false;
+        lockGestureAdmitted = false;
+        admittedLockedKeys.clear();
+        lockScreenRateLimiter.reset();
+    }
+
+    public synchronized boolean injectWakeupIfLocked() {
+        if (!deviceState.isKeyguardLocked()) {
+            return false;
+        }
+        boolean ok = injectKeyTap(KeyEvent.KEYCODE_WAKEUP, 0);
+        Remote15Daemon.log("LOCKSCREEN_WAKEUP keyguardShowing=true ok=" + ok);
+        return ok;
+    }
+
     public synchronized void injectTouch(int protoAction, int pointerId, float x, float y) {
-        if (deviceState.isKeyguardLocked()) {
-            Remote15Daemon.log("WARN: Refused touch injection while device is locked");
+        boolean locked = deviceState.isKeyguardLocked();
+        if (!locked && wasLocked) {
+            onDeviceUnlocked();
+        }
+        if (locked) {
+            wasLocked = true;
+            injectLockedTouch(protoAction, pointerId, x, y);
             return;
         }
         long now = SystemClock.uptimeMillis();
@@ -183,7 +217,67 @@ public final class InputInjector {
         }
     }
 
+    /**
+     * Rate-limited single-finger touch injection while keyguard is showing.
+     * Coordinates are NEVER logged while locked so PIN-pad taps cannot be reconstructed from logs.
+     */
+    private void injectLockedTouch(int protoAction, int pointerId, float x, float y) {
+        long now = SystemClock.uptimeMillis();
+        if (protoAction == Protocol.TOUCH_DOWN) {
+            if (!activePointers.isEmpty()) {
+                // Allow single-finger swipe-up / PIN tap only while locked
+                Remote15Daemon.log("LOCKSCREEN_RATELIMIT touch rejected reason=multi-touch-blocked (coords redacted)");
+                return;
+            }
+            LockScreenRateLimiter.Decision d = lockScreenRateLimiter.tryAcquire();
+            if (!d.allowed) {
+                Remote15Daemon.log("LOCKSCREEN_RATELIMIT touch rejected reason=" + d.reason
+                        + " retryAfterMs=" + d.retryAfterMs + " (coords redacted)");
+                return;
+            }
+            activePointers.put(pointerId, new float[]{x, y});
+            touchDownTime = now;
+            gestureMoveCount = 0;
+            gestureMaxPointers = 1;
+            lockGestureAdmitted = true;
+            boolean ok = dispatchMotion(touchDownTime, now, MotionEvent.ACTION_DOWN, -1, 0);
+            Remote15Daemon.log("LOCKSCREEN_INJECT touch action=DOWN ok=" + ok + " (coords redacted)");
+        } else if (protoAction == Protocol.TOUCH_MOVE) {
+            if (!lockGestureAdmitted || !activePointers.containsKey(pointerId)) {
+                return;
+            }
+            activePointers.put(pointerId, new float[]{x, y});
+            gestureMoveCount++;
+            dispatchMotion(touchDownTime, now, MotionEvent.ACTION_MOVE, -1, 0);
+        } else if (protoAction == Protocol.TOUCH_UP) {
+            if (!activePointers.containsKey(pointerId)) {
+                return;
+            }
+            activePointers.put(pointerId, new float[]{x, y});
+            boolean ok = dispatchMotion(touchDownTime, now, MotionEvent.ACTION_UP, pointerId, 0);
+            activePointers.remove(pointerId);
+            lockGestureAdmitted = false;
+            Remote15Daemon.log("LOCKSCREEN_INJECT touch action=UP moves=" + gestureMoveCount
+                    + " ok=" + ok + " (coords redacted)");
+            gestureMoveCount = 0;
+            gestureMaxPointers = 0;
+        } else if (protoAction == Protocol.TOUCH_CANCEL) {
+            if (activePointers.isEmpty()) {
+                lockGestureAdmitted = false;
+                return;
+            }
+            boolean ok = dispatchMotion(touchDownTime, now, MotionEvent.ACTION_CANCEL, -1, 0);
+            activePointers.clear();
+            lockGestureAdmitted = false;
+            gestureMoveCount = 0;
+            gestureMaxPointers = 0;
+            Remote15Daemon.log("LOCKSCREEN_INJECT touch action=CANCEL ok=" + ok + " (coords redacted)");
+        }
+    }
+
     public synchronized void cancelAllTouches() {
+        lockGestureAdmitted = false;
+        admittedLockedKeys.clear();
         if (activePointers.isEmpty()) {
             return;
         }
@@ -206,13 +300,57 @@ public final class InputInjector {
     }
 
     public synchronized void injectKey(int keyCode, int protoAction) {
-        if (deviceState.isKeyguardLocked()) {
-            Remote15Daemon.log("WARN: Refused key injection while device is locked");
-            return;
+        boolean locked = deviceState.isKeyguardLocked();
+        if (!locked && wasLocked) {
+            onDeviceUnlocked();
         }
         long now = SystemClock.uptimeMillis();
         int keyAction;
         long downTime;
+        if (locked) {
+            wasLocked = true;
+            if (protoAction == Protocol.KEY_DOWN) {
+                LockScreenRateLimiter.Decision d = lockScreenRateLimiter.tryAcquire();
+                if (!d.allowed) {
+                    Remote15Daemon.log("LOCKSCREEN_RATELIMIT key rejected reason=" + d.reason
+                            + " retryAfterMs=" + d.retryAfterMs + " (keycode redacted)");
+                    return;
+                }
+                keyAction = KeyEvent.ACTION_DOWN;
+                downTime = now;
+                keyDownTimes.put(keyCode, downTime);
+                admittedLockedKeys.add(keyCode);
+            } else if (protoAction == Protocol.KEY_UP) {
+                if (!admittedLockedKeys.remove(keyCode)) {
+                    return;
+                }
+                keyAction = KeyEvent.ACTION_UP;
+                Long prev = keyDownTimes.remove(keyCode);
+                downTime = prev != null ? prev : now;
+            } else {
+                return;
+            }
+
+            KeyEvent event = new KeyEvent(
+                    downTime,
+                    now,
+                    keyAction,
+                    keyCode,
+                    0,
+                    0,
+                    KeyCharacterMap.VIRTUAL_KEYBOARD,
+                    0,
+                    0,
+                    InputDevice.SOURCE_KEYBOARD
+            );
+            boolean ok = injectEvent(event);
+            // NEVER log keyCode while locked (could be a PIN digit)
+            Remote15Daemon.log("LOCKSCREEN_INJECT key action="
+                    + (protoAction == Protocol.KEY_DOWN ? "DOWN" : "UP")
+                    + " ok=" + ok + " (keycode redacted)");
+            return;
+        }
+
         if (protoAction == Protocol.KEY_DOWN) {
             keyAction = KeyEvent.ACTION_DOWN;
             downTime = now;

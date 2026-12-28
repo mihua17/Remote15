@@ -16,16 +16,23 @@
 
 与依赖电脑运行 ADB 转发的传统投屏不同，月遥将服务端常驻在安卓本机，iPhone 无需实现 ADB 协议即可直接控制手机。
 
-## 正式发布：v1.0.1
+## 正式发布：v1.1.0
 
-最新版本 **v1.0.1**（iOS `1.0.1 (6)` / 安卓守护端 `1.0.1` / KernelSU 模块 `1.0.1`，`versionCode=6`）已发布，重点修复同局域网 **原画 @120 fps + 音频** 高负载下心跳被视频流饿死断连、以及异常断开后重连卡在 `Auth OK` 收不到 `device-info` 的问题，完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+最新版本 **v1.1.0**（iOS `1.1.0 (7)` / 安卓守护端 `1.1.0` / KernelSU 模块 `1.1.0`，`versionCode=7`）已发布，在完整保留 v1.0.1 高负载优先级流控与心跳加固的基础上，新增 **AltStore / LCSign 官方应用源**、**锁屏连接与机主手动输 PIN 解锁（含 BFU Token 路径迁移）** 以及 **单连接双向断点续传文件传输**，完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-- **主要功能**：H.264 硬件编码低延迟控屏、**原画 / 720p / 480p** 三档画质与 **30 / 60 / 90 / 120 fps** 四档帧率切换、48 kHz **AAC-LC** 系统音频、整段中文上屏与双向剪贴板、真多点触控捏合缩放、**优先级非阻塞流控与关键帧感知丢帧 + 僵尸会话即时抢占**、**同局域网自动判定与首页缓存预判**、持久伪熄屏、主机历史记录、性能统计浮层、可拖动边缘吸附悬浮工具栏、诊断日志导出、Token `HMAC-SHA256` 鉴权与 KernelSU root 开机自启模块。
+- **主要功能**：
+  - **AltStore / SideStore / LCSign 官方应用源**：仓库根目录提供标准 [`altstore.json`](altstore.json)（源地址：`https://raw.githubusercontent.com/mihua17/YueYao/main/altstore.json`），配套 `tools/sync_altstore.py` 自动从构建产物同步版本、大小、日期与 Release 下载链接。
+  - **锁屏连接 + 机主手动输 PIN 解锁（绝不绕过锁屏）**：支持设备锁屏时通过 `HMAC-SHA256` 鉴权连接、实时抓屏、上滑呼出密码界面并由机主自行输入 PIN 解锁；内置防爆破限频与零坐标/零按键脱敏日志；KernelSU 模块支持 **BFU（首次解锁前）** root-only Token 路径 `/data/adb/remote15/token`（`600 root:root`）并自动静默迁移旧安装。
+  - **双向文件传输（同连接低优先级流控）**：iPhone ↔ 安卓 `/sdcard/Download/YueYao/` 分片传输（默认 128 KB 分片，4 分片有界在途窗口）、双向流式 **SHA-256** 校验、进度与速度展示、取消与断线断点续传；复用服务端四级优先级写队列（`P0 控制/心跳 > P1 音频 > P2 视频 > P3 文件分片`），传大文件时不饿死心跳与视频流。
+  - **全部既有核心能力完整保留**：H.264 硬编 **原画 / 720p / 480p** + **30 / 60 / 90 / 120 fps** 动态切换、48 kHz **AAC-LC** 系统音频、整段中文上屏与双向剪贴板、真多点触控捏合缩放、**v1.0.1 优先级非阻塞流控 + 僵尸会话即时抢占**、同局域网自动判定与首页缓存预判、持久伪熄屏、可拖动边缘吸附悬浮工具栏与诊断日志导出。
 - **安装方式**：
-  1. **iPhone 客户端**：在 [GitHub Releases (`v1.0.1`)](https://github.com/mihua17/YueYao/releases/tag/v1.0.1) 下载未签名 **`YueYao.ipa`**（或通过手动 `workflow_dispatch` 触发 CI 构建），使用 AltStore / SideStore / Sideloadly 自签安装并信任证书。
-  2. **安卓服务端（推荐 KernelSU 模块）**：将 `YueYao-ksu-module.zip` 放入手机 `/sdcard/Download/YueYao-ksu-module.zip`，在 KernelSU 管理器中本地刷入并重启手机即可 root 自启。
-  3. **Token 与连接**：在手机 `/data/local/tmp/remote15-token`（权限 `600`）写入 `<your-token>`，iPhone 端主机填入 `<phone-lan-ip>` 或 `<tailscale-ip>`、端口 `28183`、粘贴 `<your-token>` 连接。
-- **已知限制摘要**：仅限局域网或 Tailscale 内网使用（严禁端口转发到公网）；锁屏时拒绝输入注入不绕过锁屏；真 `sysfs` 背光 0 伪熄屏需要刷入 KernelSU root 模块；未签名 IPA 需个人证书自签并按期续签（详见下方 [已知限制](#已知限制)）。
+  1. **iPhone 客户端（推荐 AltStore / SideStore / LCSign 源订阅）**：
+     - 在 AltStore / SideStore / LiveContainer (LCSign) 中添加官方源 URL：
+       `https://raw.githubusercontent.com/mihua17/YueYao/main/altstore.json`
+     - 或在 [GitHub Releases (`v1.1.0`)](https://github.com/mihua17/YueYao/releases/tag/v1.1.0) 手动下载未签名 **`YueYao.ipa`**（或通过手动 `workflow_dispatch` 触发 CI 构建）后自签安装并信任证书。
+  2. **安卓服务端（推荐 KernelSU 模块）**：将 `YueYao-ksu-module.zip` 放入手机 `/sdcard/Download/YueYao-ksu-module.zip`，在 KernelSU 管理器中本地刷入并重启手机即可 root 自启。安装脚本与 `service.sh` 会自动将旧 `/data/local/tmp/remote15-token` 静默迁移至 BFU 可读的 `/data/adb/remote15/token`（`600 root:root`）。
+  3. **Token 与连接**：新安装建议将 `<your-token>` 写入 `/data/adb/remote15/token`（`chmod 600`，`chown 0:0`；手动 shell 调试或旧安装仍兼容 `/data/local/tmp/remote15-token`），iPhone 端主机填入 `<phone-lan-ip>` 或 `<tailscale-ip>`、端口 `28183`、粘贴 `<your-token>` 连接。
+- **已知限制摘要**：仅限局域网或 Tailscale 内网使用（严禁端口转发到公网）；锁屏连接绝不绕过锁屏、需机主手动输入 PIN 且锁屏时禁止剪贴板/文本/文件访问；真 `sysfs` 背光 0 伪熄屏与 BFU 自启需要刷入 KernelSU root 模块；未签名 IPA 需个人证书自签并按期续签（详见下方 [已知限制](#已知限制)）。
 
 ## 核心特性
 
@@ -43,8 +50,9 @@
   - **可拖动边缘吸附悬浮工具栏与弯月浮球 + 统一控制面板 + 文本/剪贴板快捷栏**：展开工具栏左侧带独立拖动手柄（亦支持长按后拖动，绝不与按钮点击冲突），收起后的弯月浮球支持自由拖动并自动吸附最近边缘，竖屏/横屏分别记忆停靠位置；单手切换画质、30/60/90/120 帧率、系统音频、持久伪熄屏（`0x34`/`0x35`，断开与守护重启后保持，仅显式关闭或物理亮屏恢复）、诊断日志、整段文字发送与双向剪贴板。
   - **真多点触控采集**：UIKit 多点触控层支持并发多指（含边缘容错与指针清理），支持双指缩放与双指滑动。
   - **断线保护**：每 2s 心跳 `ping/pong`（6s 超时），断线时保留最后一帧并按指数退避自动重连。
-- **KernelSU / Magisk 开机自启模块**：带 3 秒自愈 watchdog 循环的 `YueYao-ksu-module.zip` 模块包，不改动任何防火墙规则。
-- **内置安全边界**：单端口 `28183` + `HMAC-SHA256` Challenge-Response 鉴权；锁屏状态（`isKeyguardLocked`）拒绝一切触摸/按键/文本注入，绝不绕过锁屏。
+- **KernelSU / Magisk 开机自启模块（BFU 就绪）**：带 3 秒自愈 watchdog 循环与安装/启动自动迁移脚本的 `YueYao-ksu-module.zip` 模块包；Token 存放于设备加密/未加密 root 专属路径 `/data/adb/remote15/token`（`600 root:root`），不访问 CE 存储，不改动任何防火墙规则。
+- **内置安全边界与锁屏可控解锁**：单端口 `28183` + `HMAC-SHA256` Challenge-Response 鉴权；锁屏时允许已鉴权机主看画面、上滑并自行输入 PIN（绝不绕过锁屏、单指限频防爆破、日志零坐标/零按键脱敏），同时严格禁止锁屏态文本粘贴、剪贴板读写与文件访问。
+- **同连接双向文件传输（`0x40`–`0x48`）**：iPhone 选文件上传至安卓 `/sdcard/Download/YueYao/`，或浏览安卓该目录下载回 iPhone 并调起系统保存/分享表；默认 128 KB 分片 + 4 分片有界在途窗口 + 双端流式 SHA-256 校验 + 断线 `.part` 断点续传；默认同名不覆盖自动编号（`name (1).ext`），服务端 P3 最低优先队列保障心跳与音视频流畅。
 
 ## 系统架构
 
@@ -144,18 +152,44 @@ swiftc ios-client\Remote15\NetworkClassifier.swift ios-client\Remote15\Diagnosti
 adb -s <phone-lan-ip>:5555 shell 'kill $(cat /data/local/tmp/remote15.pid) 2>/dev/null; rm -f /data/local/tmp/remote15.pid'
 ```
 
-### 2. 获取并自签安装 iOS 客户端「月遥」（未签名 IPA）
+### 2. 获取并自签安装 iOS 客户端「月遥」（AltStore / LCSign 源或未签名 IPA）
 
-1. 在 GitHub 仓库 [mihua17/YueYao Actions → `build-ios-unsigned`](https://github.com/mihua17/YueYao/actions/workflows/build-ios.yml) 页面点击 **Run workflow**（或执行 `gh workflow run build-ios.yml --ref main`；工作流仅支持手动 `workflow_dispatch` 触发）。
-2. 构建完成后下载 artifact **`YueYao-unsigned-ipa`** 并解压得到 **`YueYao.ipa`**。
-3. 使用 **AltStore** / **SideStore** / **Sideloadly** 自签安装到 iPhone，并在 **设置 → 通用 → VPN 与设备管理** 中信任开发者证书。
+**方式 A（推荐）：添加 AltStore / SideStore / LiveContainer (LCSign) 应用源**
+- 源地址：`https://raw.githubusercontent.com/mihua17/YueYao/main/altstore.json`
+- 在 AltStore / SideStore / LCSign 的 Sources 页面粘贴上述 URL 即可获取最新 Release 版本与后续更新提示。
 
-### 3. 连接手机（同局域网 vs 远程）
+**方式 B：手动下载或 CI 构建未签名 IPA**
+1. 在 [GitHub Releases](https://github.com/mihua17/YueYao/releases) 下载对应版本的未签名 **`YueYao.ipa`**；或在 [Actions → `build-ios-unsigned`](https://github.com/mihua17/YueYao/actions/workflows/build-ios.yml) 页面点击 **Run workflow**（或执行 `gh workflow run build-ios.yml --ref main`；工作流仅支持手动 `workflow_dispatch` 触发），下载 artifact **`YueYao-unsigned-ipa`**。
+2. 使用 **AltStore** / **SideStore** / **Sideloadly** / **LCSign** 自签安装到 iPhone，并在 **设置 → 通用 → VPN 与设备管理** 中信任开发者证书。
+
+**发布者同步 `altstore.json` 清单步骤（未来发版复用）**：
+```powershell
+# CI 构建产出 YueYao.ipa 并上传至 GitHub Release 后，本地一键同步 altstore.json 并远程校验：
+python tools\sync_altstore.py --ipa path\to\YueYao.ipa --tag v1.1.0 --notes "版本更新说明"
+git add altstore.json
+git commit -m "chore(altstore): sync v1.1.0 metadata"
+git push origin main
+python tools\sync_altstore.py --validate --verify-remote
+```
+
+### 3. 连接手机（同局域网 vs 远程）、锁屏解锁与文件传输
 
 打开 iPhone 上的 **月遥**：
 - **同局域网直连**：主机 IP 填入安卓手机局域网地址 `<phone-lan-ip>`（且 iPhone 与安卓连入同一 Wi-Fi 子网，自动判定为 **`同局域网`**，默认 **原画 + 120 fps + 开启音频**），端口保持 `28183`。
 - **Tailscale / 远程**：主机 IP 填入安卓手机 Tailscale 地址 `<tailscale-ip>`（或跨子网/蜂窝网络，自动判定为 **`远程`**，默认 **720p + 60 fps + 静音**），端口保持 `28183`。
-- **配对 token**：粘贴 `<your-token>`（与手机 `/data/local/tmp/remote15-token` 一致），点击 **连接并开始遥控**，并在首次弹出时允许 iOS **本地网络** 权限。
+- **配对 token**：粘贴 `<your-token>`（与手机 `/data/adb/remote15/token` 或 `/data/local/tmp/remote15-token` 一致），点击 **连接并开始遥控**，并在首次弹出时允许 iOS **本地网络** 权限。
+- **锁屏连接与手动输 PIN 解锁**：
+  - 当手机处于锁屏状态时，连上后画面顶部会显示「设备处于锁屏状态」横幅（若手机息屏休眠可点横幅右侧「唤醒」按钮）。
+  - 直接在画面中向上滑动呼出 PIN 键盘，由机主本人手动点按输入 PIN 解锁（系统绝不绕过锁屏，也不记录任何 PIN 或锁屏触摸坐标；锁屏态单指输入启用 220ms 最小间隔与突发冷却限频）。解锁后约 0.5 秒内横幅自动消失并恢复全功能多点触控。
+  - **旧安装 Token 迁移至 BFU 路径**（无需打印 Token）：刷入 `v1.1.0` KernelSU 模块时 `customize.sh` 与开机 `service.sh` 会自动将 `/data/local/tmp/remote15-token` 静默复制到 `/data/adb/remote15/token` 并设置 `chmod 600`（`root:root`）。如需手动迁移：
+    ```sh
+    su -c 'mkdir -p /data/adb/remote15 && chmod 700 /data/adb/remote15 && cp /data/local/tmp/remote15-token /data/adb/remote15/token && chown 0:0 /data/adb/remote15/token && chmod 600 /data/adb/remote15/token'
+    ```
+- **双向文件传输**：
+  - 连接并解锁手机后，点击悬浮工具栏 **控制 → 双向文件传输** 打开文件面板：
+  - **iPhone → 安卓**：点击「选择 iPhone 文件发送」从系统文件选择器挑选任意文件，分片发送至安卓 `/sdcard/Download/YueYao/`（自动建目录、默认同名自动加 `(1)` 编号不覆盖、双端流式 SHA-256 校验、支持取消与断线断点续传）。
+  - **安卓 → iPhone**：面板自动列出 `/sdcard/Download/YueYao/` 内文件（文件名、大小、修改时间），点击「下载」完成 SHA-256 校验后点「保存/分享」调起 iOS 系统分享/存储到「文件」。
+  - 传输全程走服务端 P3 最低优先队列与有界在途滑窗，边控屏边传大文件不会卡死心跳。
 
 ## 协议与安全
 
@@ -164,8 +198,8 @@ adb -s <phone-lan-ip>:5555 shell 'kill $(cat /data/local/tmp/remote15.pid) 2>/de
 - **仅限私有网络**：服务只用于局域网或 Tailscale 加密隧道，**严禁做路由器端口转发或暴露至公网**。
 - **Token 管理与轮换**：
   - Token 从文件读取，绝不硬编码进代码或提交至仓库（`.gitignore` 已屏蔽 `.local-token` 与 `token.txt`）。
-  - 手机端 token 文件权限保持 `chmod 600`；iOS 端持久化至 Keychain（`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`）。
-  - 轮换步骤：在手机端生成新随机 token 写入 `/data/local/tmp/remote15-token`（`chmod 600`）→ 重启守护进程 → 同步更新 PC `.local-token` 与 iPhone App 内的配对 token。
+  - 手机端 token 主路径（KernelSU root BFU）：`/data/adb/remote15/token`（目录 `700`、文件 `600`，`root:root`）；旧路径 `/data/local/tmp/remote15-token`（`600`）仍兼容并自动静默迁移；iOS 端持久化至 Keychain（`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`）。
+  - 轮换步骤：在手机端生成新随机 token 写入 `/data/adb/remote15/token`（`chmod 600`；若手动 shell 启动则同步更新 `/data/local/tmp/remote15-token`）→ 重启守护进程 → 同步更新 PC `.local-token` 与 iPhone App 内的配对 token。
 
 ## 仓库结构
 
@@ -197,7 +231,8 @@ YueYao/
 
 ## 已知限制
 
-- **不绕过锁屏**：当安卓设备处于锁屏状态时，守护进程拒绝一切触摸、按键与文本注入，需人工解锁后恢复控制。
+- **锁屏安全边界（不绕过锁屏）**：锁屏态允许已鉴权机主查看锁屏画面、上滑并手动输入 PIN 解锁，但强制执行单指限频（220ms 最小间隔 + 12 次/10s 触发 5s 冷却）、日志零坐标/零按键脱敏，且锁屏时继续禁止文本粘贴、剪贴板与文件传输；BFU（重启首次解锁前）自启依赖 KernelSU 模块在 `/data/adb/remote15/token` 读取密钥（需实机重启完成端到端验收）。
+- **文件传输存储与目录限制**：双向文件传输限定在安卓 `/sdcard/Download/YueYao/` 单级目录内（禁止路径穿越与隐藏文件访问），且在锁屏/CE 存储未挂载前自动拒绝并返回明确状态提示。
 - **静止画面帧率自然下降**：30/60/90/120 fps 为编码器上限；画面静止时系统不产生新帧，输出帧率会自然低于目标上限以节省电量与带宽。
 - **文本提交方式**：整段文本通过系统剪贴板 + `KEYCODE_PASTE` 原子上屏并在约 450ms 后尝试恢复原剪贴板；少数禁用粘贴的密码/特殊输入框可能不接受粘贴事件。
 - **Android 后台剪贴板权限**：在 `adb shell (uid=2000)` 下 `IClipboard` 读写均实测可用；在部分 ROM/高权限策略变动下若读取被系统限制，客户端会明确提示而不崩溃。

@@ -57,10 +57,20 @@ jobs:
           cp -R "$APP_PATH" dist/Payload/
           (cd dist && zip -r -y YueYao.ipa Payload)
           ls -lh dist/YueYao.ipa
+          shasum -a 256 dist/YueYao.ipa
+
+      - name: Preview synced altstore.json metadata
+        run: |
+          python3 tools/sync_altstore.py \
+            --ipa ios-client/dist/YueYao.ipa \
+            --out ios-client/dist/altstore.json \
+            --validate
 
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: YueYao-unsigned-ipa
-          path: ios-client/dist/YueYao.ipa
+          path: |
+            ios-client/dist/YueYao.ipa
+            ios-client/dist/altstore.json
           if-no-files-found: error

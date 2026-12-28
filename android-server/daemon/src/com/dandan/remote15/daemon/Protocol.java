@@ -47,6 +47,16 @@ public final class Protocol {
     public static final byte MSG_FPS_STATE = 0x39;
     public static final byte MSG_STATS = 0x3F;
 
+    public static final byte MSG_FILE_LIST_REQ = 0x40;
+    public static final byte MSG_FILE_LIST_RESP = 0x41;
+    public static final byte MSG_FILE_OFFER = 0x42;
+    public static final byte MSG_FILE_ACCEPT = 0x43;
+    public static final byte MSG_FILE_CHUNK = 0x44;
+    public static final byte MSG_FILE_ACK = 0x45;
+    public static final byte MSG_FILE_DONE = 0x46;
+    public static final byte MSG_FILE_CANCEL = 0x47;
+    public static final byte MSG_FILE_GET = 0x48;
+
     public static final int TOUCH_DOWN = 0;
     public static final int TOUCH_MOVE = 1;
     public static final int TOUCH_UP = 2;
@@ -112,6 +122,24 @@ public final class Protocol {
         buf.putLong(ptsUs);
         if (aacLen > 0) {
             buf.put(aacData);
+        }
+        buf.flip();
+        return buf;
+    }
+
+    public static ByteBuffer encodeFileChunkBuffer(int transferId, long offset, byte[] data, int len) {
+        int chunkLen = (data == null || len <= 0) ? 0 : Math.min(len, data.length);
+        int payloadLen = 12 + chunkLen;
+        ByteBuffer buf = ByteBuffer.allocate(8 + payloadLen).order(ByteOrder.BIG_ENDIAN);
+        buf.put(MAGIC_0);
+        buf.put(MAGIC_1);
+        buf.put(VERSION);
+        buf.put(MSG_FILE_CHUNK);
+        buf.putInt(payloadLen);
+        buf.putInt(transferId);
+        buf.putLong(offset);
+        if (chunkLen > 0) {
+            buf.put(data, 0, chunkLen);
         }
         buf.flip();
         return buf;

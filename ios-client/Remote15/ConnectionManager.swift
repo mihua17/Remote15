@@ -69,6 +69,7 @@ final class ConnectionManager: ObservableObject {
 
     let videoDecoder = VideoDecoder()
     let audioPlayer = AudioPlayer()
+    let fileTransfer = FileTransferManager()
     let diagnosticLog = DiagnosticLogStore.shared
     var onAuthenticated: ((String, UInt16) -> Void)?
 
@@ -88,6 +89,7 @@ final class ConnectionManager: ObservableObject {
     private var initialSettingsDispatched = false
     private var receivedDeviceInfo = false
     private var hasLoggedInitialScreenOff = false
+    private var lastLoggedLockedState: Bool? = nil
     private var initialConfigFallbackWorkItem: DispatchWorkItem?
     private var deviceInfoTimeoutWorkItem: DispatchWorkItem?
     private var targetQuality: RemoteProtocol.VideoQuality = .p720
@@ -126,6 +128,9 @@ final class ConnectionManager: ObservableObject {
     init() {
         videoDecoder.onRequestKeyframe = { [weak self] in
             self?.requestKeyframe()
+        }
+        fileTransfer.sendFrame = { [weak self] data, completion in
+            self?.sendFileFrame(data, completion: completion)
         }
     }
 
@@ -383,6 +388,29 @@ final class ConnectionManager: ObservableObject {
         }
     }
 
+    private func sendFileFrame(_ data: Data, completion: @escaping (Bool) -> Void) {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated, let conn = self.connection else {
+                completion(false)
+                return
+            }
+            let gen = self.generation
+            conn.send(content: data, completion: .contentProcessed { [weak self] error in
+                if let error = error {
+                    completion(false)
+                    guard let self = self else { return }
+                    self.netQueue.async { [weak self] in
+                        guard let self = self, self.generation == gen else { return }
+                        self.diagnosticLog.log(.error, "TCP send failed (file-transfer): \(error.localizedDescription)")
+                        self.handleDisconnectLocked(reason: "文件传输发送失败（\(error.localizedDescription)）", gen: gen)
+                    }
+                } else {
+                    completion(true)
+                }
+            })
+        }
+    }
+
     private func showTransientFeedback(_ message: String) {
         updateUI {
             self.feedbackClearWorkItem?.cancel()
@@ -408,8 +436,10 @@ final class ConnectionManager: ObservableObject {
         initialSettingsDispatched = false
         receivedDeviceInfo = false
         hasLoggedInitialScreenOff = false
+        lastLoggedLockedState = nil
         latestVideoPtsUs = 0
         frameCursor.reset(keepingCapacity: false)
+        fileTransfer.handleConnectionClosed()
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
@@ -718,6 +748,15 @@ final class ConnectionManager: ObservableObject {
                     diagnosticLog.log(.screenOff, "Daemon initial device-info screenOff=\(sOff) method=\(reportedScreenOffMethod ?? "none")")
                 }
 
+                let curLocked = info.isKeyguardActive
+                if lastLoggedLockedState != curLocked {
+                    lastLoggedLockedState = curLocked
+                    diagnosticLog.log(
+                        .session,
+                        "Lock-screen state: keyguardShowing=\(curLocked), lockScreenInputAllowed=\(info.supportsLockScreenInput), interactive=\(info.interactive ?? true)"
+                    )
+                }
+
                 let appliedQ = targetQuality
                 let appliedF = targetFps
                 let appliedA = targetAudioEnabled
@@ -888,7 +927,35 @@ final class ConnectionManager: ObservableObject {
                 }
             }
 
-        case .auth, .touch, .key, .text, .getClipboard, .requestKeyframe, .setQuality, .setFps, .setScreenOff, .setAudio, .stats:
+        case .fileListResp:
+            recordInboundActivity()
+            fileTransfer.handleListResponse(payload)
+
+        case .fileOffer:
+            recordInboundActivity()
+            fileTransfer.handleFileOffer(payload)
+
+        case .fileAccept:
+            recordInboundActivity()
+            fileTransfer.handleFileAccept(payload)
+
+        case .fileChunk:
+            recordInboundActivity()
+            fileTransfer.handleFileChunk(payload)
+
+        case .fileAck:
+            recordInboundActivity()
+            fileTransfer.handleFileAck(payload)
+
+        case .fileDone:
+            recordInboundActivity()
+            fileTransfer.handleFileDone(payload)
+
+        case .fileCancel:
+            recordInboundActivity()
+            fileTransfer.handleFileCancel(payload)
+
+        case .auth, .touch, .key, .text, .getClipboard, .requestKeyframe, .setQuality, .setFps, .setScreenOff, .setAudio, .stats, .fileListReq, .fileGet:
             break
         }
 

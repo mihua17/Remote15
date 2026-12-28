@@ -1,0 +1,39 @@
+{
+  "name": "月遥 YueYao",
+  "subtitle": "用 iPhone 低延迟远程控制已 root 的安卓手机",
+  "description": "月遥（YueYao）官方 AltStore / SideStore / LiveContainer (LCSign) 应用源，提供官方 GitHub Release 未签名 IPA，支持 120fps H.264 控屏、AAC-LC 音频、锁屏连接手动输 PIN 解锁、双向断点续传文件传输、同局域网自动判定与持久伪熄屏。",
+  "iconURL": "https://raw.githubusercontent.com/mihua17/YueYao/main/docs/icon.png",
+  "website": "https://github.com/mihua17/YueYao",
+  "tintColor": "#F07C44",
+  "featuredApps": [
+    "com.dandan.Remote15"
+  ],
+  "apps": [
+    {
+      "name": "月遥",
+      "bundleIdentifier": "com.dandan.Remote15",
+      "developerName": "mihua17",
+      "subtitle": "低延迟远程控制已 root 安卓手机",
+      "localizedDescription": "用 iPhone 经局域网或 Tailscale 低延迟远程控制已 root 的安卓手机。\n• 最高 120fps MediaCodec H.264 硬件编码与原画/720p/480p 动态切换\n• 48kHz AAC-LC 系统音频流、真多点触控捏合缩放、整段中文上屏与双向剪贴板\n• 锁屏连接与手动输 PIN 解锁（不绕过锁屏、不记录 PIN、防爆破限频）\n• 双向分片文件传输（SHA-256 校验、断点续传、低优先队列不卡控屏与心跳）\n• 同局域网自动判定、持久伪熄屏、HMAC-SHA256 鉴权与诊断日志",
+      "iconURL": "https://raw.githubusercontent.com/mihua17/YueYao/main/docs/icon.png",
+      "tintColor": "#F07C44",
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "连接小米 15 进行远程控制"
+        }
+      },
+      "versions": [
+        {
+          "version": "1.0.1",
+          "buildVersion": "6",
+          "date": "2026-12-28T11:24:19Z",
+          "localizedDescription": "修复同局域网原画 @120fps + 音频高负载下心跳饿死断连与重连卡在 Auth OK 的问题：引入服务端优先级非阻塞写队列、僵尸会话即时抢占及 iOS 3s device-info 握手超时保护。",
+          "downloadURL": "https://github.com/mihua17/YueYao/releases/download/v1.0.1/YueYao.ipa",
+          "size": 1864429,
+          "minOSVersion": "16.0"
+        }
+      ]
+    }
+  ]
+}

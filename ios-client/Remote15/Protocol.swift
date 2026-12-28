@@ -38,6 +38,16 @@ enum RemoteProtocol {
         case setFps = 0x38
         case fpsState = 0x39
         case stats = 0x3F
+
+        case fileListReq = 0x40
+        case fileListResp = 0x41
+        case fileOffer = 0x42
+        case fileAccept = 0x43
+        case fileChunk = 0x44
+        case fileAck = 0x45
+        case fileDone = 0x46
+        case fileCancel = 0x47
+        case fileGet = 0x48
     }
 
     enum TouchAction: UInt8 {
@@ -55,7 +65,10 @@ enum RemoteProtocol {
     enum AndroidKeyCode {
         static let home: Int32 = 3
         static let back: Int32 = 4
+        static let enter: Int32 = 66
+        static let del: Int32 = 67
         static let appSwitch: Int32 = 187
+        static let wakeup: Int32 = 224
     }
 
     enum VideoQuality: String, CaseIterable, Identifiable, Codable {
@@ -229,6 +242,11 @@ enum RemoteProtocol {
         let height: Int
         let rotation: Int
         let locked: Bool
+        let keyguardShowing: Bool?
+        let interactive: Bool?
+        let lockScreenInputAllowed: Bool?
+        let fileTransferSupported: Bool?
+        let daemonVersion: String?
         let lanIp: String?
         let lanPrefixLen: Int?
         let lanIps: [String]?
@@ -237,6 +255,14 @@ enum RemoteProtocol {
         let supportedFps: [Int]?
         let screenOff: Bool?
         let screenOffMethod: String?
+
+        var isKeyguardActive: Bool {
+            keyguardShowing ?? locked
+        }
+
+        var supportsLockScreenInput: Bool {
+            lockScreenInputAllowed ?? false
+        }
 
         var allReportedLanIps: [String] {
             var list: [String] = []
@@ -320,6 +346,74 @@ enum RemoteProtocol {
         let detail: String?
     }
 
+    struct RemoteFileEntry: Codable, Equatable, Identifiable {
+        let name: String
+        let size: Int64
+        let mtimeMs: Int64
+
+        var id: String { "\(name)#\(mtimeMs)#\(size)" }
+    }
+
+    struct FileListResponse: Codable, Equatable {
+        let ok: Bool
+        let dir: String?
+        let files: [RemoteFileEntry]
+        let detail: String?
+    }
+
+    struct FileOfferPayload: Codable, Equatable {
+        let transferId: UInt32
+        let name: String
+        let size: Int64
+        let sha256: String
+        let chunkSize: Int
+        let overwrite: Bool?
+    }
+
+    struct FileAcceptPayload: Codable, Equatable {
+        let transferId: UInt32
+        let ok: Bool
+        let offset: Int64
+        let resumed: Bool?
+        let windowChunks: Int?
+        let savedName: String?
+        let detail: String?
+    }
+
+    struct FileAckPayload: Codable, Equatable {
+        let transferId: UInt32
+        let receivedBytes: Int64
+        let nextOffset: Int64?
+        let creditChunks: Int?
+    }
+
+    struct FileDonePayload: Codable, Equatable {
+        let transferId: UInt32
+        let ok: Bool
+        let sha256: String?
+        let size: Int64?
+        let savedName: String?
+        let detail: String?
+    }
+
+    struct FileCancelPayload: Codable, Equatable {
+        let transferId: UInt32
+        let reason: String?
+    }
+
+    struct FileGetPayload: Codable, Equatable {
+        let transferId: UInt32
+        let name: String
+        let offset: Int64?
+        let chunkSize: Int?
+    }
+
+    struct FileChunkFrame {
+        let transferId: UInt32
+        let offset: UInt64
+        let data: Data
+    }
+
     static func encodeFrame(type: Msg, payload: Data = Data()) -> Data {
         var data = Data(capacity: 8 + payload.count)
         data.append(magic[0])
@@ -395,6 +489,68 @@ enum RemoteProtocol {
 
     static func encodeSetAudio(_ enabled: Bool) -> Data {
         encodeFrame(type: .setAudio, payload: Data([enabled ? 1 : 0]))
+    }
+
+    static func encodeFileListReq() -> Data {
+        encodeFrame(type: .fileListReq)
+    }
+
+    static func encodeFileOffer(_ offer: FileOfferPayload) -> Data {
+        let payload = (try? JSONEncoder().encode(offer)) ?? Data()
+        return encodeFrame(type: .fileOffer, payload: payload)
+    }
+
+    static func encodeFileAccept(_ accept: FileAcceptPayload) -> Data {
+        let payload = (try? JSONEncoder().encode(accept)) ?? Data()
+        return encodeFrame(type: .fileAccept, payload: payload)
+    }
+
+    static func encodeFileChunk(transferId: UInt32, offset: UInt64, data: Data) -> Data {
+        var payload = Data(capacity: 12 + data.count)
+        var tidBE = transferId.bigEndian
+        var offBE = offset.bigEndian
+        withUnsafeBytes(of: &tidBE) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: &offBE) { payload.append(contentsOf: $0) }
+        if !data.isEmpty {
+            payload.append(data)
+        }
+        return encodeFrame(type: .fileChunk, payload: payload)
+    }
+
+    static func encodeFileAck(_ ack: FileAckPayload) -> Data {
+        let payload = (try? JSONEncoder().encode(ack)) ?? Data()
+        return encodeFrame(type: .fileAck, payload: payload)
+    }
+
+    static func encodeFileDone(_ done: FileDonePayload) -> Data {
+        let payload = (try? JSONEncoder().encode(done)) ?? Data()
+        return encodeFrame(type: .fileDone, payload: payload)
+    }
+
+    static func encodeFileCancel(transferId: UInt32, reason: String) -> Data {
+        let body = FileCancelPayload(transferId: transferId, reason: reason)
+        let payload = (try? JSONEncoder().encode(body)) ?? Data()
+        return encodeFrame(type: .fileCancel, payload: payload)
+    }
+
+    static func encodeFileGet(_ req: FileGetPayload) -> Data {
+        let payload = (try? JSONEncoder().encode(req)) ?? Data()
+        return encodeFrame(type: .fileGet, payload: payload)
+    }
+
+    static func parseFileChunk(_ payload: Data) -> FileChunkFrame? {
+        guard payload.count >= 12 else { return nil }
+        let base = payload.startIndex
+        let tid = (UInt32(payload[base]) << 24)
+            | (UInt32(payload[base + 1]) << 16)
+            | (UInt32(payload[base + 2]) << 8)
+            | UInt32(payload[base + 3])
+        var offset: UInt64 = 0
+        for i in 0..<8 {
+            offset = (offset << 8) | UInt64(payload[base + 4 + i])
+        }
+        let body = payload.count > 12 ? Data(payload[(base + 12)..<payload.endIndex]) : Data()
+        return FileChunkFrame(transferId: tid, offset: offset, data: body)
     }
 
     static func authResponse(token: Data, challenge: Data) -> Data {

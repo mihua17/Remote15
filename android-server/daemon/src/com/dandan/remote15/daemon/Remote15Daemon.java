@@ -47,7 +47,7 @@ import javax.crypto.spec.SecretKeySpec;
  *   for userspace-proxied Tailscale sessions.
  */
 public final class Remote15Daemon {
-    public static final String VERSION = "1.0.1";
+    public static final String VERSION = "1.1.0";
     private static final int DEFAULT_SHORT_SIDE = 720;
     private static final int DEFAULT_FPS = 60;
     private static final int DEFAULT_BITRATE_BPS = 6_000_000;
@@ -257,6 +257,14 @@ public final class Remote15Daemon {
             // 3. Immediately enqueue device-info + screen-off-state BEFORE preempting/waiting on media or encoder start
             DeviceState.DisplayInfoSnapshot info = deviceState.query();
             PseudoScreenOff.StateResult screenState = pseudoScreenOff.getCurrentState();
+            if (info.locked) {
+                log("LOCKSCREEN_CONNECT (" + peer + ") keyguardShowing=true interactive=" + info.interactive
+                        + " screenOff=" + screenState.off);
+                if (!info.interactive && !screenState.off) {
+                    inputInjector.injectWakeupIfLocked();
+                    info = deviceState.query();
+                }
+            }
             byte[] infoBytes = info.toJson(DEFAULT_FPS, screenState.off, screenState.method)
                     .toString().getBytes(StandardCharsets.UTF_8);
             session.writer.enqueueControl(Protocol.MSG_DEVICE_INFO, infoBytes);
@@ -266,7 +274,8 @@ public final class Remote15Daemon {
             session.sendServerPingProbe();
             log("Sent device-info (" + peer + "): " + info.model + " " + info.width + "x" + info.height
                     + " rot=" + info.rotation + " hz=" + info.displayRefreshRate
-                    + " locked=" + info.locked + " lanIpCount=" + info.lanIps.size()
+                    + " locked=" + info.locked + " interactive=" + info.interactive
+                    + " lanIpCount=" + info.lanIps.size()
                     + " screenOff=" + screenState.off + " (" + screenState.method + ")");
 
             // 4. Promote this authenticated session and preempt any previous/zombie session immediately
@@ -319,6 +328,7 @@ public final class Remote15Daemon {
         final SocketChannel channel;
         final FrameChannelReader reader;
         final SessionWriter writer;
+        final FileTransferSession fileTransfer;
 
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final AtomicBoolean cleanedUp = new AtomicBoolean(false);
@@ -328,6 +338,7 @@ public final class Remote15Daemon {
         private volatile ScreenEncoder encoder;
         private volatile AudioCaptureEncoder audio;
         private volatile boolean encoderRequested = false;
+        private volatile boolean lastReportedLocked = false;
 
         // Server-initiated ping congestion monitor (for Tailscale userspace loopback queue control)
         private final AtomicInteger serverPingSeq = new AtomicInteger(0);
@@ -371,6 +382,7 @@ public final class Remote15Daemon {
             this.channel = channel;
             this.reader = reader;
             this.writer = new SessionWriter(channel, peer, this);
+            this.fileTransfer = new FileTransferSession(peer, deviceState, this.writer);
             this.controlExecutor = Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "remote15-ctrl-" + id);
                 t.setDaemon(true);
@@ -415,6 +427,7 @@ public final class Remote15Daemon {
                 return;
             }
             monitorExecutor.shutdownNow();
+            fileTransfer.close();
             controlExecutor.shutdownNow();
             try {
                 controlExecutor.awaitTermination(800, TimeUnit.MILLISECONDS);
@@ -498,7 +511,8 @@ public final class Remote15Daemon {
         }
 
         void runSessionLoop(DeviceState.DisplayInfoSnapshot initialInfo) throws IOException {
-            // Fast 250ms congestion check; sends server ping every 500ms and 0x3F stats every 1s
+            this.lastReportedLocked = initialInfo.locked;
+            // Fast 250ms congestion check; sends server ping every 500ms, keyguard state delta, and 0x3F stats every 1s
             monitorExecutor.scheduleAtFixedRate(this::onMonitorTick, MONITOR_TICK_MS, MONITOR_TICK_MS, TimeUnit.MILLISECONDS);
 
             // Brief wait (up to 450ms) for client's initial set-quality / set-fps without corrupting framing
@@ -612,9 +626,26 @@ public final class Remote15Daemon {
                     }
                 }
 
-                // Send lightweight server ping probe every 500ms (24 B/s)
+                // Send lightweight server ping probe every 500ms (24 B/s) and push live keyguard state transitions
                 if ((tick % 2L) == 0L) {
                     sendServerPingProbe();
+                    boolean curLocked = deviceState.isKeyguardLocked();
+                    if (curLocked != lastReportedLocked) {
+                        boolean prevLocked = lastReportedLocked;
+                        lastReportedLocked = curLocked;
+                        if (!curLocked) {
+                            inputInjector.onDeviceUnlocked();
+                        }
+                        log("LOCKSCREEN_STATE (" + peer + ") changed locked=" + prevLocked
+                                + "->" + curLocked + " keyguardShowing=" + curLocked);
+                        DeviceState.DisplayInfoSnapshot updated = deviceState.query();
+                        PseudoScreenOff.StateResult ss = pseudoScreenOff.getCurrentState();
+                        ScreenEncoder encCur = this.encoder;
+                        int curFps = encCur != null ? encCur.getFps() : DEFAULT_FPS;
+                        byte[] bytes = updated.toJson(curFps, ss.off, ss.method)
+                                .toString().getBytes(StandardCharsets.UTF_8);
+                        writer.enqueueControl(Protocol.MSG_DEVICE_INFO, bytes);
+                    }
                 }
 
                 // Emit optional 0x3F stats telemetry every 1s (ignored gracefully by v1.0.0 iOS)
@@ -681,6 +712,30 @@ public final class Remote15Daemon {
                     break;
                 case Protocol.MSG_GET_CLIPBOARD:
                     submitControl(this::handleGetClipboard);
+                    break;
+                case Protocol.MSG_FILE_LIST_REQ:
+                    fileTransfer.handleListRequest();
+                    break;
+                case Protocol.MSG_FILE_OFFER:
+                    fileTransfer.handleFileOffer(frame.payload);
+                    break;
+                case Protocol.MSG_FILE_ACCEPT:
+                    fileTransfer.handleFileAccept(frame.payload);
+                    break;
+                case Protocol.MSG_FILE_CHUNK:
+                    fileTransfer.handleFileChunk(frame.payload);
+                    break;
+                case Protocol.MSG_FILE_ACK:
+                    fileTransfer.handleFileAck(frame.payload);
+                    break;
+                case Protocol.MSG_FILE_DONE:
+                    fileTransfer.handleFileDone(frame.payload);
+                    break;
+                case Protocol.MSG_FILE_CANCEL:
+                    fileTransfer.handleFileCancel(frame.payload);
+                    break;
+                case Protocol.MSG_FILE_GET:
+                    fileTransfer.handleFileGet(frame.payload);
                     break;
                 default:
                     // Protocol rule: ignore unknown types for forward compatibility
@@ -951,6 +1006,10 @@ public final class Remote15Daemon {
         }
 
         private void handleSetClipboard(byte[] payload) {
+            if (deviceState.isKeyguardLocked()) {
+                sendClipboardState(false, "set", 0, "device-locked");
+                return;
+            }
             String text = payload != null ? new String(payload, StandardCharsets.UTF_8) : "";
             inputInjector.bumpClipboardSeq();
             if (text.isEmpty()) {
@@ -966,6 +1025,10 @@ public final class Remote15Daemon {
         }
 
         private void handleGetClipboard() {
+            if (deviceState.isKeyguardLocked()) {
+                sendClipboardState(false, "get", 0, "device-locked");
+                return;
+            }
             ClipboardHelper.ClipboardResult res = clipboardHelper.getClipboardText();
             if (res.ok) {
                 byte[] utf8 = (res.text != null ? res.text : "").getBytes(StandardCharsets.UTF_8);

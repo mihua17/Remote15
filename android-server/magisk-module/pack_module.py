@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Packages the 月遥 YueYao (Remote15) KernelSU / Magisk autostart module zip.
 
-Bundles module.prop, service.sh (with LF line endings and 0755 mode), and the
+Bundles module.prop, customize.sh, service.sh (with LF line endings and 0755 mode), and the
 compiled android-server/daemon/build/remote15-daemon.jar into:
   android-server/magisk-module/build/YueYao-ksu-module.zip
 """
@@ -31,11 +31,13 @@ def main() -> int:
     out_zip = out_dir / "YueYao-ksu-module.zip"
 
     prop_bytes = (mod_dir / "module.prop").read_bytes().replace(b"\r\n", b"\n")
+    cust_bytes = (mod_dir / "customize.sh").read_bytes().replace(b"\r\n", b"\n")
     svc_bytes = (mod_dir / "service.sh").read_bytes().replace(b"\r\n", b"\n")
     jar_bytes = daemon_jar.read_bytes()
 
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         add_unix_file(zf, "module.prop", prop_bytes, 0o644)
+        add_unix_file(zf, "customize.sh", cust_bytes, 0o755)
         add_unix_file(zf, "service.sh", svc_bytes, 0o755)
         add_unix_file(zf, "remote15-daemon.jar", jar_bytes, 0o644)
 

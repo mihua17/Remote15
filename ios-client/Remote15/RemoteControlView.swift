@@ -18,6 +18,7 @@ private struct ToolbarSizePreferenceKey: PreferenceKey {
 /// persistent pseudo-off/stats/diagnostic log/clipboard), haptics, and portrait/landscape adaptation.
 struct RemoteControlView: View {
     @ObservedObject var connection: ConnectionManager
+    @ObservedObject var fileTransfer: FileTransferManager
     var onManualQualitySelected: ((RemoteProtocol.VideoQuality) -> Void)?
     var onManualFpsSelected: ((RemoteProtocol.TargetFps) -> Void)?
     var onManualAudioSelected: ((Bool) -> Void)?
@@ -27,6 +28,7 @@ struct RemoteControlView: View {
     @State private var showingControlPanel = false
     @State private var showingTextBar = false
     @State private var showingDiagnosticLog = false
+    @State private var showingFileTransfer = false
     @State private var draftText = ""
     @State private var pulseMoon = false
     @FocusState private var textFieldFocused: Bool
@@ -83,7 +85,9 @@ struct RemoteControlView: View {
                     androidWidth: androidWidth,
                     androidHeight: androidHeight
                 ) { action, pointerId, x, y in
-                    guard connection.state == .connected, !(connection.deviceInfo?.locked ?? false) else {
+                    let locked = connection.deviceInfo?.isKeyguardActive ?? false
+                    let allowLocked = connection.deviceInfo?.supportsLockScreenInput ?? false
+                    guard connection.state == .connected, (!locked || allowLocked) else {
                         return
                     }
                     connection.sendTouch(action: action, pointerId: pointerId, x: x, y: y)
@@ -164,6 +168,12 @@ struct RemoteControlView: View {
                 lastDialedHost: connection.lastDialedHost,
                 lastDaemonLanIps: connection.lastDaemonLanIps,
                 lastVerdictText: connection.lastRouteEvaluation?.summary ?? connection.activeRoute.label
+            )
+        }
+        .sheet(isPresented: $showingFileTransfer) {
+            FileTransferView(
+                connection: connection,
+                fileTransfer: fileTransfer
             )
         }
         .onAppear {
@@ -516,20 +526,81 @@ struct RemoteControlView: View {
                 .transition(.opacity)
             }
 
-            if connection.deviceInfo?.locked == true {
+            if connection.deviceInfo?.isKeyguardActive == true {
+                let allowLocked = connection.deviceInfo?.supportsLockScreenInput ?? false
                 HStack(spacing: 8) {
                     Image(systemName: "lock.fill")
-                        .foregroundStyle(YueYaoTheme.moonCream)
-                    Text("手机已锁定，请在安卓端解锁后继续操作")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(YueYaoTheme.textPrimary)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(YueYaoTheme.warmGlow)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(allowLocked ? "设备处于锁屏状态" : "手机已锁定")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(YueYaoTheme.moonCream)
+                        Text(allowLocked
+                             ? "向上滑动呼出密码界面并自行输入 PIN 解锁（不绕过锁屏、不记录 PIN）"
+                             : "请在安卓端解锁后继续操作（升级服务端至 v1.1.0 支持远程输 PIN）")
+                            .font(.caption2)
+                            .foregroundStyle(YueYaoTheme.textPrimary.opacity(0.92))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if allowLocked {
+                        Spacer(minLength: 4)
+                        Button {
+                            YueYaoHaptics.light()
+                            connection.sendKeyPress(keyCode: RemoteProtocol.AndroidKeyCode.wakeup)
+                        } label: {
+                            Text("唤醒")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(YueYaoTheme.navyBottom)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(YueYaoTheme.primaryGradient, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(YueYaoTheme.navyTop.opacity(0.88), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(YueYaoTheme.navyTop.opacity(0.90), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .stroke(YueYaoTheme.warmGlow.opacity(0.55), lineWidth: 1)
+                )
+            }
+
+            if let activeTx = fileTransfer.activeTransfer {
+                HStack(spacing: 8) {
+                    Image(systemName: activeTx.direction == .upload ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(YueYaoTheme.warmGlow)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(activeTx.direction.rawValue)：\(activeTx.fileName)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(YueYaoTheme.textPrimary)
+                            .lineLimit(1)
+                        ProgressView(value: activeTx.progress)
+                            .tint(YueYaoTheme.warmGlow)
+                    }
+                    Text(String(format: "%.0f%%", activeTx.progress * 100.0))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(YueYaoTheme.moonCream)
+                    Button("详情") {
+                        YueYaoHaptics.light()
+                        showingControlPanel = false
+                        showingFileTransfer = true
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(YueYaoTheme.navyBottom)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(YueYaoTheme.primaryGradient, in: Capsule())
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(YueYaoTheme.warmGlow.opacity(0.45), lineWidth: 0.9)
                 )
             }
 
@@ -895,6 +966,43 @@ struct RemoteControlView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                }
+
+                // Bidirectional File Transfer entry
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("双向文件传输（/sdcard/Download/YueYao）")
+                        .font(.caption)
+                        .foregroundStyle(YueYaoTheme.textSecondary)
+                    Button {
+                        YueYaoHaptics.medium()
+                        showingControlPanel = false
+                        showingFileTransfer = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "folder.fill.badge.gearshape")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(YueYaoTheme.warmGlow)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(fileTransfer.activeTransfer != nil ? "查看传输进度" : "发送 / 浏览下载手机文件")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(YueYaoTheme.textPrimary)
+                                Text(fileTransfer.activeTransfer.map {
+                                    String(format: "%@ · %.0f%% · %.1f MB/s", $0.fileName, $0.progress * 100.0, $0.speedMBps)
+                                } ?? "SHA-256 校验 · 低优先队列不卡控屏与心跳")
+                                    .font(.caption2)
+                                    .foregroundStyle(YueYaoTheme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(YueYaoTheme.textSecondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
                 }
 
                 // Unified Toggles: Audio, Persistent Pseudo-off, Stats Overlay

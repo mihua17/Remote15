@@ -1,28 +1,77 @@
 #!/system/bin/sh
-# Remote15 (月遥) KernelSU / Magisk 开机自启守护服务（不改动任何防火墙规则）
-# - Token 固定从 /data/local/tmp/remote15-token 读取（权限 600，绝不硬编码）
-# - 优先使用模块内置 remote15-daemon.jar，降级使用 /data/local/tmp/remote15-daemon.jar
-# - Watchdog 循环在进程异常退出后 3 秒自动拉起
+# Remote15 (月遥 YueYao) KernelSU / Magisk 开机自启守护服务（不改动任何防火墙规则）
+# BFU (Before First Unlock) 就绪设计（v1.1.0+）：
+# - 全程仅使用设备加密/未加密 root 路径（/data/adb/remote15、$MODDIR、/data/local/tmp），
+#   不访问任何 CE 存储（/sdcard、/data/media、/data/user/0），首次解锁前即可启动。
+# - Token 主路径：/data/adb/remote15/token（目录 700、文件 600，root:root，绝不打印内容）。
+# - 兼容旧安装：若主路径不存在而旧路径 /data/local/tmp/remote15-token 存在，自动静默迁移。
+# - 优先使用模块内置 remote15-daemon.jar，降级使用 /data/local/tmp/remote15-daemon.jar。
+# - Watchdog 循环在进程异常退出后 3 秒自动拉起。
 
 MODDIR=${0%/*}
-TOKEN_FILE="/data/local/tmp/remote15-token"
+TOKEN_DIR="/data/adb/remote15"
+BFU_TOKEN_FILE="$TOKEN_DIR/token"
+LEGACY_TOKEN_FILE="/data/local/tmp/remote15-token"
 PORT="28183"
 LOG_FILE="/data/local/tmp/remote15.log"
 PID_FILE="/data/local/tmp/remote15.pid"
 WATCHDOG_PID_FILE="/data/local/tmp/remote15-watchdog.pid"
 
+# Ensure BFU root-only directory exists even if /data/local/tmp is not ready yet
+mkdir -p "$TOKEN_DIR" 2>/dev/null
+chown 0:0 "$TOKEN_DIR" 2>/dev/null
+chmod 700 "$TOKEN_DIR" 2>/dev/null
+
+if [ ! -d "/data/local/tmp" ]; then
+    LOG_FILE="$TOKEN_DIR/remote15.log"
+    PID_FILE="$TOKEN_DIR/remote15.pid"
+    WATCHDOG_PID_FILE="$TOKEN_DIR/remote15-watchdog.pid"
+fi
+
 log_msg() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [remote15-service] $1" >> "$LOG_FILE"
 }
 
+resolve_token_file() {
+    mkdir -p "$TOKEN_DIR" 2>/dev/null
+    chown 0:0 "$TOKEN_DIR" 2>/dev/null
+    chmod 700 "$TOKEN_DIR" 2>/dev/null
+
+    # Auto-migrate from legacy path if BFU token is missing/empty (never logs token contents)
+    if [ ! -s "$BFU_TOKEN_FILE" ] && [ -s "$LEGACY_TOKEN_FILE" ]; then
+        if cp "$LEGACY_TOKEN_FILE" "$BFU_TOKEN_FILE" 2>/dev/null; then
+            chown 0:0 "$BFU_TOKEN_FILE" 2>/dev/null
+            chmod 600 "$BFU_TOKEN_FILE" 2>/dev/null
+            log_msg "Migrated legacy token to BFU root-only path ($BFU_TOKEN_FILE, mode 600)"
+        else
+            log_msg "WARN: Failed to migrate legacy token to $BFU_TOKEN_FILE; using legacy fallback"
+        fi
+    fi
+
+    if [ -s "$BFU_TOKEN_FILE" ]; then
+        chown 0:0 "$BFU_TOKEN_FILE" 2>/dev/null
+        chmod 600 "$BFU_TOKEN_FILE" 2>/dev/null
+        echo "$BFU_TOKEN_FILE"
+        return 0
+    fi
+
+    if [ -s "$LEGACY_TOKEN_FILE" ]; then
+        echo "$LEGACY_TOKEN_FILE"
+        return 0
+    fi
+
+    echo ""
+    return 1
+}
+
 run_watchdog() {
-    # Wait for Android boot_completed (up to 120s)
+    # Wait for Android sys.boot_completed=1 (fires during BFU on lockscreen, BEFORE user CE unlock)
     tries=0
     while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$tries" -lt 60 ]; do
         sleep 2
         tries=$((tries + 1))
     done
-    sleep 5
+    sleep 3
 
     # Stop any previous watchdog instance
     if [ -f "$WATCHDOG_PID_FILE" ]; then
@@ -32,7 +81,8 @@ run_watchdog() {
         fi
     fi
     echo "$$" > "$WATCHDOG_PID_FILE"
-    log_msg "Watchdog started (pid=$$, moddir=$MODDIR)"
+    CE_STATE=$(getprop sys.user.0.ce_available 2>/dev/null)
+    log_msg "Watchdog started (pid=$$, moddir=$MODDIR, ce_available=${CE_STATE:-false})"
 
     while true; do
         JAR="$MODDIR/remote15-daemon.jar"
@@ -46,8 +96,9 @@ run_watchdog() {
             continue
         fi
 
-        if [ ! -f "$TOKEN_FILE" ] || [ ! -s "$TOKEN_FILE" ]; then
-            log_msg "WARN: token file missing or empty ($TOKEN_FILE); retrying in 10s"
+        ACTIVE_TOKEN=$(resolve_token_file)
+        if [ -z "$ACTIVE_TOKEN" ] || [ ! -s "$ACTIVE_TOKEN" ]; then
+            log_msg "WARN: token file missing or empty ($BFU_TOKEN_FILE / $LEGACY_TOKEN_FILE); retrying in 10s"
             sleep 10
             continue
         fi
@@ -60,8 +111,8 @@ run_watchdog() {
             fi
         fi
 
-        log_msg "Launching Remote15Daemon (jar=$JAR port=$PORT)"
-        app_process -Djava.class.path="$JAR" / com.dandan.remote15.daemon.Remote15Daemon "$TOKEN_FILE" "$PORT" >> "$LOG_FILE" 2>&1 &
+        log_msg "Launching Remote15Daemon (jar=$JAR tokenPath=$ACTIVE_TOKEN port=$PORT)"
+        app_process -Djava.class.path="$JAR" / com.dandan.remote15.daemon.Remote15Daemon "$ACTIVE_TOKEN" "$PORT" >> "$LOG_FILE" 2>&1 &
         CHILD_PID=$!
         echo "$CHILD_PID" > "$PID_FILE"
         wait "$CHILD_PID"
@@ -71,5 +122,5 @@ run_watchdog() {
     done
 }
 
-# Run watchdog detached so late_start service.sh returns immediately
+# Run watchdog detached so late_start service.sh returns immediately (BFU-safe)
 run_watchdog </dev/null >/dev/null 2>&1 &
