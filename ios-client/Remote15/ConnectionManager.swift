@@ -73,9 +73,11 @@ final class ConnectionManager: ObservableObject {
     var onAuthenticated: ((String, UInt16) -> Void)?
 
     private let netQueue = DispatchQueue(label: "com.dandan.remote15.network", qos: .userInteractive)
+    private let heartbeatQueue = DispatchQueue(label: "com.dandan.remote15.heartbeat", qos: .userInteractive)
+    private let heartbeatLock = NSLock()
     private var connection: NWConnection?
     private var generation: UInt64 = 0
-    private var receiveBuffer = Data()
+    private var frameCursor = FrameBufferCursor()
 
     private var activeHost: String = ""
     private var activePort: UInt16 = RemoteProtocol.defaultPort
@@ -84,8 +86,10 @@ final class ConnectionManager: ObservableObject {
     private var sessionLocalWifi: LocalIPv4Interface?
     private var sessionManualOverrides = SessionManualOverrides.none
     private var initialSettingsDispatched = false
+    private var receivedDeviceInfo = false
     private var hasLoggedInitialScreenOff = false
     private var initialConfigFallbackWorkItem: DispatchWorkItem?
+    private var deviceInfoTimeoutWorkItem: DispatchWorkItem?
     private var targetQuality: RemoteProtocol.VideoQuality = .p720
     private var targetFps: RemoteProtocol.TargetFps = .fps60
     private var targetAudioEnabled: Bool = false
@@ -97,9 +101,17 @@ final class ConnectionManager: ObservableObject {
     private var feedbackClearWorkItem: DispatchWorkItem?
     private var pingTimer: DispatchSourceTimer?
     private var statsTimer: DispatchSourceTimer?
+
+    // Guarded by heartbeatLock so ping transmission and pong/media liveness checks
+    // run on heartbeatQueue without waiting behind 120fps receive parsing on netQueue.
+    private var hbGeneration: UInt64 = 0
+    private var hbAuthenticated: Bool = false
+    private var hbConnection: NWConnection?
     private var pingSeq: UInt32 = 0
     private var pendingPings: [UInt32: Date] = [:]
     private var lastPongDate = Date()
+    private var lastInboundMediaDate = Date()
+    private var lastDelayedPongLogDate = Date.distantPast
     private var pongSampleCount: Int = 0
     private var lastLoggedRttMs: Int = -1
 
@@ -186,8 +198,10 @@ final class ConnectionManager: ObservableObject {
             self.manualDisconnect = false
             self.reconnectAttempt = 0
             self.latestVideoPtsUs = 0
+            self.heartbeatLock.lock()
             self.pongSampleCount = 0
             self.lastLoggedRttMs = -1
+            self.heartbeatLock.unlock()
             self.videoDecoder.reset(removeImage: true)
             self.audioPlayer.stop()
             self.audioPlayer.setMuted(!initialAudio)
@@ -387,12 +401,15 @@ final class ConnectionManager: ObservableObject {
         reconnectWorkItem = nil
         initialConfigFallbackWorkItem?.cancel()
         initialConfigFallbackWorkItem = nil
+        deviceInfoTimeoutWorkItem?.cancel()
+        deviceInfoTimeoutWorkItem = nil
         stopTimersLocked()
         authenticated = false
         initialSettingsDispatched = false
+        receivedDeviceInfo = false
         hasLoggedInitialScreenOff = false
         latestVideoPtsUs = 0
-        receiveBuffer.removeAll(keepingCapacity: false)
+        frameCursor.reset(keepingCapacity: false)
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
@@ -408,11 +425,13 @@ final class ConnectionManager: ObservableObject {
         let gen = generation
         authenticated = false
         initialSettingsDispatched = false
+        receivedDeviceInfo = false
         hasLoggedInitialScreenOff = false
-        receiveBuffer.removeAll(keepingCapacity: true)
+        frameCursor.reset(keepingCapacity: true)
 
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
+        tcpOptions.enableKeepalive = true
         tcpOptions.connectionTimeout = 8
         let params = NWParameters(tls: nil, tcp: tcpOptions)
 
@@ -453,12 +472,23 @@ final class ConnectionManager: ObservableObject {
         conn.start(queue: netQueue)
     }
 
+    private func sendChecked(conn: NWConnection, data: Data, gen: UInt64, label: String) {
+        conn.send(content: data, completion: .contentProcessed { [weak self] error in
+            guard let error = error, let self = self else { return }
+            self.netQueue.async { [weak self] in
+                guard let self = self, self.generation == gen else { return }
+                self.diagnosticLog.log(.error, "TCP send failed (\(label)): \(error.localizedDescription)")
+                self.handleDisconnectLocked(reason: "发送失败（\(error.localizedDescription)）", gen: gen)
+            }
+        })
+    }
+
     private func receiveNextChunkLocked(conn: NWConnection, gen: UInt64) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 262144) { [weak self] data, _, isComplete, error in
             guard let self = self, self.generation == gen else { return }
 
             if let data = data, !data.isEmpty {
-                self.receiveBuffer.append(data)
+                self.frameCursor.append(data)
                 if !self.drainFramesLocked(conn: conn, gen: gen) {
                     return
                 }
@@ -479,70 +509,46 @@ final class ConnectionManager: ObservableObject {
     }
 
     private func drainFramesLocked(conn: NWConnection, gen: UInt64) -> Bool {
-        while receiveBuffer.count >= 8 {
-            let base = receiveBuffer.startIndex
-            let m0 = receiveBuffer[base]
-            let m1 = receiveBuffer[base + 1]
-            let ver = receiveBuffer[base + 2]
-            let rawType = receiveBuffer[base + 3]
-
-            if m0 != RemoteProtocol.magic[0] || m1 != RemoteProtocol.magic[1] {
+        while true {
+            switch frameCursor.nextFrame() {
+            case .needMoreData:
+                return true
+            case .invalidMagic:
                 handleDisconnectLocked(reason: "协议帧头校验失败", gen: gen)
                 return false
-            }
-            if ver != RemoteProtocol.version {
+            case .unsupportedVersion(let ver):
                 failNonRetryableLocked("协议版本不兼容（收到 v\(ver)，仅支持 v\(RemoteProtocol.version)）")
                 return false
-            }
-
-            let length = Int(
-                (UInt32(receiveBuffer[base + 4]) << 24)
-                    | (UInt32(receiveBuffer[base + 5]) << 16)
-                    | (UInt32(receiveBuffer[base + 6]) << 8)
-                    | UInt32(receiveBuffer[base + 7])
-            )
-            if length < 0 || length > RemoteProtocol.maxPayloadBytes {
+            case .invalidLength(let length):
                 handleDisconnectLocked(reason: "收到异常帧长度：\(length)", gen: gen)
                 return false
-            }
-            guard receiveBuffer.count >= 8 + length else {
-                break
-            }
-
-            let payload = Data(receiveBuffer[(base + 8)..<(base + 8 + length)])
-            let remaining = receiveBuffer.count - (8 + length)
-            if remaining == 0 {
-                receiveBuffer.removeAll(keepingCapacity: true)
-            } else {
-                receiveBuffer = Data(receiveBuffer[(base + 8 + length)..<receiveBuffer.endIndex])
-            }
-
-            if !handleFrameLocked(rawType: rawType, payload: payload, conn: conn, gen: gen) {
-                return false
+            case .frame(let rawType, let payload):
+                if !handleFrameLocked(rawType: rawType, payload: payload, conn: conn, gen: gen) {
+                    return false
+                }
             }
         }
-        return true
     }
 
-    private func dispatchInitialSettingsLocked(conn: NWConnection, reason: String) {
+    private func dispatchInitialSettingsLocked(conn: NWConnection, gen: UInt64, reason: String) {
         guard !initialSettingsDispatched else { return }
         initialSettingsDispatched = true
         initialConfigFallbackWorkItem?.cancel()
         initialConfigFallbackWorkItem = nil
 
         let qualityFrame = RemoteProtocol.encodeSetQuality(targetQuality, fps: targetFps)
-        conn.send(content: qualityFrame, completion: .contentProcessed { _ in })
+        sendChecked(conn: conn, data: qualityFrame, gen: gen, label: "initial-set-quality")
 
         audioPlayer.setMuted(!targetAudioEnabled)
         if targetAudioEnabled {
             let audioFrame = RemoteProtocol.encodeSetAudio(true)
-            conn.send(content: audioFrame, completion: .contentProcessed { _ in })
+            sendChecked(conn: conn, data: audioFrame, gen: gen, label: "initial-set-audio")
         } else {
             audioPlayer.stop()
         }
 
         let reqKf = RemoteProtocol.encodeFrame(type: .requestKeyframe)
-        conn.send(content: reqKf, completion: .contentProcessed { _ in })
+        sendChecked(conn: conn, data: reqKf, gen: gen, label: "initial-request-keyframe")
 
         diagnosticLog.log(
             .settings,
@@ -563,7 +569,7 @@ final class ConnectionManager: ObservableObject {
             }
             let digest = RemoteProtocol.authResponse(token: activeToken, challenge: payload)
             let authFrame = RemoteProtocol.encodeFrame(type: .auth, payload: digest)
-            conn.send(content: authFrame, completion: .contentProcessed { _ in })
+            sendChecked(conn: conn, data: authFrame, gen: gen, label: "auth")
 
         case .authResult:
             guard payload.count == 1 else {
@@ -572,22 +578,37 @@ final class ConnectionManager: ObservableObject {
             }
             if payload[payload.startIndex] == 1 {
                 authenticated = true
+                receivedDeviceInfo = false
                 reconnectAttempt = 0
-                lastPongDate = Date()
-                pongSampleCount = 0
-                lastLoggedRttMs = -1
                 startTimersLocked(conn: conn, gen: gen)
-                diagnosticLog.log(.session, "Auth OK (HMAC-SHA256 verified); awaiting device-info for real same-LAN verdict")
+                diagnosticLog.log(.session, "Auth OK (HMAC-SHA256 verified); awaiting device-info (timeout=\(Int(SessionHealth.deviceInfoTimeoutSeconds))s)")
 
-                // Daemon sends device-info immediately after auth-result (within ~1-5ms) and waits 250ms
+                // Fail-fast guard: if daemon never delivers device-info within 3s after Auth OK,
+                // log, tear down, and auto-reconnect with exponential backoff instead of hanging.
+                let diTimeoutWork = DispatchWorkItem { [weak self] in
+                    guard let self = self,
+                          self.generation == gen,
+                          self.authenticated,
+                          !self.receivedDeviceInfo else { return }
+                    self.diagnosticLog.log(
+                        .error,
+                        "device-info timeout after \(Int(SessionHealth.deviceInfoTimeoutSeconds))s post-Auth OK; tearing down for auto-reconnect"
+                    )
+                    self.handleDisconnectLocked(reason: "握手超时（3s 未收到设备信息）", gen: gen)
+                }
+                deviceInfoTimeoutWorkItem?.cancel()
+                deviceInfoTimeoutWorkItem = diTimeoutWork
+                netQueue.asyncAfter(deadline: .now() + SessionHealth.deviceInfoTimeoutSeconds, execute: diTimeoutWork)
+
+                // Daemon sends device-info immediately after auth-result (within ~1-5ms) and waits 450ms
                 // for our initial set-quality. Wait briefly for device-info so we evaluate the REAL
                 // same-LAN verdict first and start the encoder directly at 原画+120fps+audio when same-LAN!
                 let fallbackWork = DispatchWorkItem { [weak self] in
                     guard let self = self, self.generation == gen, self.authenticated else { return }
-                    self.dispatchInitialSettingsLocked(conn: conn, reason: "preliminary-fallback-timeout")
+                    self.dispatchInitialSettingsLocked(conn: conn, gen: gen, reason: "preliminary-fallback-timeout")
                 }
                 initialConfigFallbackWorkItem = fallbackWork
-                netQueue.asyncAfter(deadline: .now() + 0.18, execute: fallbackWork)
+                netQueue.asyncAfter(deadline: .now() + 0.35, execute: fallbackWork)
 
                 let connectedHost = activeHost
                 let connectedPort = activePort
@@ -612,7 +633,12 @@ final class ConnectionManager: ObservableObject {
             }
 
         case .deviceInfo:
-            if let info = try? JSONDecoder().decode(RemoteProtocol.DeviceInfo.self, from: payload) {
+            recordInboundActivity()
+            do {
+                let info = try JSONDecoder().decode(RemoteProtocol.DeviceInfo.self, from: payload)
+                receivedDeviceInfo = true
+                deviceInfoTimeoutWorkItem?.cancel()
+                deviceInfoTimeoutWorkItem = nil
                 let prevRoute = sessionRoute
                 let freshWifi = NetworkClassifier.currentWifiInterface()
                 sessionLocalWifi = freshWifi
@@ -656,7 +682,7 @@ final class ConnectionManager: ObservableObject {
                     targetFps = nextFps
                     targetAudioEnabled = nextAudio
                     diagnosticLog.log(.settings, "Post-connect resolved (\(eval.route.label)): \(resolved.diagnosticDescription)")
-                    dispatchInitialSettingsLocked(conn: conn, reason: "post-connect-verdict")
+                    dispatchInitialSettingsLocked(conn: conn, gen: gen, reason: "post-connect-verdict")
                 } else {
                     // Fallback already sent preliminary settings (or rotation device-info arrived):
                     // upgrade/update ONLY when resolved differs (never overriding manual selections!)
@@ -710,9 +736,12 @@ final class ConnectionManager: ObservableObject {
                         self.screenOffMethod = reportedScreenOffMethod
                     }
                 }
+            } catch {
+                diagnosticLog.log(.error, "Failed to decode device-info JSON (\(payload.count)B): \(error.localizedDescription)")
             }
 
         case .videoConfig:
+            recordInboundActivity()
             if let cfg = try? JSONDecoder().decode(RemoteProtocol.VideoConfig.self, from: payload),
                let sps = Data(base64Encoded: cfg.sps),
                let pps = Data(base64Encoded: cfg.pps) {
@@ -727,6 +756,7 @@ final class ConnectionManager: ObservableObject {
             }
 
         case .videoFrame:
+            recordInboundActivity()
             if let vf = RemoteProtocol.parseVideoFrame(payload) {
                 latestVideoPtsUs = vf.ptsUs
                 windowFrames += 1
@@ -735,6 +765,7 @@ final class ConnectionManager: ObservableObject {
             }
 
         case .audioConfig:
+            recordInboundActivity()
             if let acfg = try? JSONDecoder().decode(RemoteProtocol.AudioConfig.self, from: payload) {
                 let asc = acfg.asc.flatMap { Data(base64Encoded: $0) }
                 audioPlayer.configure(sampleRate: acfg.sampleRate, channels: acfg.channels, asc: asc)
@@ -744,6 +775,7 @@ final class ConnectionManager: ObservableObject {
             }
 
         case .audioFrame:
+            recordInboundActivity()
             if targetAudioEnabled, let af = RemoteProtocol.parseAudioFrame(payload) {
                 audioPlayer.enqueue(aacData: af.aacData, ptsUs: af.ptsUs, latestVideoPtsUs: latestVideoPtsUs)
             }
@@ -819,27 +851,40 @@ final class ConnectionManager: ObservableObject {
             }
 
         case .ping:
+            recordInboundActivity()
             let pong = RemoteProtocol.encodeFrame(type: .pong, payload: payload)
-            conn.send(content: pong, completion: .contentProcessed { _ in })
+            sendChecked(conn: conn, data: pong, gen: gen, label: "pong")
 
         case .pong:
-            lastPongDate = Date()
+            let now = Date()
+            var measuredRtt: (seq: UInt32, rtt: Int, shouldLog: Bool)? = nil
+            heartbeatLock.lock()
+            lastPongDate = now
+            lastInboundMediaDate = now
             if let seq = RemoteProtocol.parseUInt32BE(payload), let sentAt = pendingPings.removeValue(forKey: seq) {
-                let rtt = max(0, Int((Date().timeIntervalSince(sentAt) * 1000.0).rounded()))
+                let rtt = max(0, Int((now.timeIntervalSince(sentAt) * 1000.0).rounded()))
                 pongSampleCount += 1
                 let significantJump = (lastLoggedRttMs >= 0) && (abs(rtt - lastLoggedRttMs) >= 30)
-                if pongSampleCount <= 3 || pongSampleCount % 5 == 0 || significantJump {
+                let shouldLog = pongSampleCount <= 3 || pongSampleCount % 5 == 0 || significantJump
+                if shouldLog {
                     lastLoggedRttMs = rtt
+                }
+                measuredRtt = (seq, rtt, shouldLog)
+            }
+            heartbeatLock.unlock()
+
+            if let sample = measuredRtt {
+                if sample.shouldLog {
                     diagnosticLog.log(
                         .rtt,
                         String(
                             format: "RTT=%dms (seq=%u, route=%@, fps=%.1f, bitrate=%.2fMbps)",
-                            rtt, seq, sessionRoute.label, latestStatsFps, latestStatsMbps
+                            sample.rtt, sample.seq, sessionRoute.label, latestStatsFps, latestStatsMbps
                         )
                     )
                 }
                 updateUI {
-                    self.pingRttMs = rtt
+                    self.pingRttMs = sample.rtt
                 }
             }
 
@@ -850,34 +895,107 @@ final class ConnectionManager: ObservableObject {
         return true
     }
 
+    private func recordInboundActivity() {
+        let now = Date()
+        heartbeatLock.lock()
+        lastInboundMediaDate = now
+        heartbeatLock.unlock()
+    }
+
     private func startTimersLocked(conn: NWConnection, gen: UInt64) {
         stopTimersLocked()
+        let now = Date()
+        heartbeatLock.lock()
+        hbGeneration = gen
+        hbAuthenticated = true
+        hbConnection = conn
         pingSeq = 0
         pendingPings.removeAll()
-        lastPongDate = Date()
+        lastPongDate = now
+        lastInboundMediaDate = now
+        lastDelayedPongLogDate = .distantPast
+        pongSampleCount = 0
+        lastLoggedRttMs = -1
+        heartbeatLock.unlock()
+
         windowFrames = 0
         windowBytes = 0
         latestStatsFps = 0
         latestStatsMbps = 0
-        windowStartDate = Date()
+        windowStartDate = now
 
-        let ping = DispatchSource.makeTimerSource(queue: netQueue)
-        ping.schedule(deadline: .now() + 2.0, repeating: 2.0)
+        // Run heartbeat timer on dedicated heartbeatQueue so ping sending & liveness checks
+        // can never be starved by 120fps frame parsing on netQueue.
+        let ping = DispatchSource.makeTimerSource(queue: heartbeatQueue)
+        ping.schedule(
+            deadline: .now() + SessionHealth.pingIntervalSeconds,
+            repeating: SessionHealth.pingIntervalSeconds
+        )
         ping.setEventHandler { [weak self] in
-            guard let self = self, self.generation == gen, self.authenticated else { return }
-            if Date().timeIntervalSince(self.lastPongDate) > 6.0 {
-                self.handleDisconnectLocked(reason: "心跳超时（6s 无 pong）", gen: gen)
+            guard let self = self else { return }
+            let tickNow = Date()
+            var actionConn: NWConnection?
+            var pingFrameToSend: Data?
+            var timedOutReason: String?
+            var delayedWarningMsg: String?
+
+            self.heartbeatLock.lock()
+            if self.hbGeneration == gen, self.hbAuthenticated, let activeConn = self.hbConnection {
+                let verdict = SessionHealth.evaluateHeartbeat(
+                    now: tickNow,
+                    lastPongDate: self.lastPongDate,
+                    lastInboundMediaDate: self.lastInboundMediaDate,
+                    timeoutSeconds: SessionHealth.heartbeatTimeoutSeconds
+                )
+                switch verdict {
+                case .timedOut(let pongAge, let mediaAge):
+                    timedOutReason = String(
+                        format: "心跳超时（pong %.1fs 且媒体帧 %.1fs 无响应）",
+                        pongAge, mediaAge
+                    )
+                case .pongDelayedMediaActive(let pongAge, let mediaAge):
+                    if tickNow.timeIntervalSince(self.lastDelayedPongLogDate) >= SessionHealth.delayedPongLogIntervalSeconds {
+                        self.lastDelayedPongLogDate = tickNow
+                        delayedWarningMsg = String(
+                            format: "Pong delayed (pongAge=%.1fs) while media active (lastFrame=%.2fs ago); keeping session alive",
+                            pongAge, mediaAge
+                        )
+                    }
+                    self.pingSeq &+= 1
+                    let seq = self.pingSeq
+                    self.pendingPings[seq] = tickNow
+                    if self.pendingPings.count > 16 {
+                        self.pendingPings.removeAll()
+                        self.pendingPings[seq] = tickNow
+                    }
+                    pingFrameToSend = RemoteProtocol.encodePing(seq: seq)
+                    actionConn = activeConn
+                case .healthy:
+                    self.pingSeq &+= 1
+                    let seq = self.pingSeq
+                    self.pendingPings[seq] = tickNow
+                    if self.pendingPings.count > 16 {
+                        self.pendingPings.removeAll()
+                        self.pendingPings[seq] = tickNow
+                    }
+                    pingFrameToSend = RemoteProtocol.encodePing(seq: seq)
+                    actionConn = activeConn
+                }
+            }
+            self.heartbeatLock.unlock()
+
+            if let warn = delayedWarningMsg {
+                self.diagnosticLog.log(.rtt, warn)
+            }
+            if let reason = timedOutReason {
+                self.netQueue.async { [weak self] in
+                    self?.handleDisconnectLocked(reason: reason, gen: gen)
+                }
                 return
             }
-            self.pingSeq &+= 1
-            let seq = self.pingSeq
-            self.pendingPings[seq] = Date()
-            if self.pendingPings.count > 16 {
-                self.pendingPings.removeAll()
-                self.pendingPings[seq] = Date()
+            if let connToUse = actionConn, let frame = pingFrameToSend {
+                self.sendChecked(conn: connToUse, data: frame, gen: gen, label: "ping")
             }
-            let frame = RemoteProtocol.encodePing(seq: seq)
-            conn.send(content: frame, completion: .contentProcessed { _ in })
         }
         pingTimer = ping
         ping.resume()
@@ -909,7 +1027,11 @@ final class ConnectionManager: ObservableObject {
         pingTimer = nil
         statsTimer?.cancel()
         statsTimer = nil
+        heartbeatLock.lock()
+        hbAuthenticated = false
+        hbConnection = nil
         pendingPings.removeAll()
+        heartbeatLock.unlock()
         windowFrames = 0
         windowBytes = 0
     }

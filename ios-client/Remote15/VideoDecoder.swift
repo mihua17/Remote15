@@ -11,6 +11,10 @@ import UIKit
 /// immediate display attachment for minimal latency.
 final class VideoDecoder {
     private let queue = DispatchQueue(label: "com.dandan.remote15.video", qos: .userInteractive)
+    private let pendingLock = NSLock()
+    private var pendingFrames: Int = 0
+    private var droppingUntilKeyframe: Bool = false
+    private let maxPendingFrames: Int = 6
     private weak var displayLayer: AVSampleBufferDisplayLayer?
     private var formatDescription: CMVideoFormatDescription?
     private var lastSps: Data?
@@ -79,8 +83,33 @@ final class VideoDecoder {
     }
 
     func decode(annexB: Data, ptsUs: Int64, keyFrame: Bool) {
+        var shouldRequestKf = false
+        pendingLock.lock()
+        if keyFrame {
+            droppingUntilKeyframe = false
+        } else if droppingUntilKeyframe || pendingFrames >= maxPendingFrames {
+            if !droppingUntilKeyframe {
+                droppingUntilKeyframe = true
+                shouldRequestKf = true
+            }
+            pendingLock.unlock()
+            if shouldRequestKf {
+                queue.async { [weak self] in
+                    self?.triggerKeyframeRequest()
+                }
+            }
+            return
+        }
+        pendingFrames += 1
+        pendingLock.unlock()
+
         queue.async { [weak self] in
             guard let self = self else { return }
+            defer {
+                self.pendingLock.lock()
+                self.pendingFrames = max(0, self.pendingFrames - 1)
+                self.pendingLock.unlock()
+            }
             let nals = Self.splitAnnexBNals(annexB)
             guard !nals.isEmpty else { return }
 
@@ -155,6 +184,9 @@ final class VideoDecoder {
     }
 
     func reset(removeImage: Bool) {
+        pendingLock.lock()
+        droppingUntilKeyframe = false
+        pendingLock.unlock()
         queue.async { [weak self] in
             guard let self = self else { return }
             self.formatDescription = nil

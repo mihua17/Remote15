@@ -67,6 +67,56 @@ public final class Protocol {
         }
     }
 
+    public static ByteBuffer encodeFrameBuffer(byte type, byte[] payload) {
+        int len = payload == null ? 0 : payload.length;
+        ByteBuffer buf = ByteBuffer.allocate(8 + len).order(ByteOrder.BIG_ENDIAN);
+        buf.put(MAGIC_0);
+        buf.put(MAGIC_1);
+        buf.put(VERSION);
+        buf.put(type);
+        buf.putInt(len);
+        if (len > 0) {
+            buf.put(payload);
+        }
+        buf.flip();
+        return buf;
+    }
+
+    public static ByteBuffer encodeVideoFrameBuffer(long ptsUs, boolean keyFrame, byte[] annexB) {
+        int annexLen = annexB == null ? 0 : annexB.length;
+        int payloadLen = 9 + annexLen;
+        ByteBuffer buf = ByteBuffer.allocate(8 + payloadLen).order(ByteOrder.BIG_ENDIAN);
+        buf.put(MAGIC_0);
+        buf.put(MAGIC_1);
+        buf.put(VERSION);
+        buf.put(MSG_VIDEO_FRAME);
+        buf.putInt(payloadLen);
+        buf.putLong(ptsUs);
+        buf.put((byte) (keyFrame ? 1 : 0));
+        if (annexLen > 0) {
+            buf.put(annexB);
+        }
+        buf.flip();
+        return buf;
+    }
+
+    public static ByteBuffer encodeAudioFrameBuffer(long ptsUs, byte[] aacData) {
+        int aacLen = aacData == null ? 0 : aacData.length;
+        int payloadLen = 8 + aacLen;
+        ByteBuffer buf = ByteBuffer.allocate(8 + payloadLen).order(ByteOrder.BIG_ENDIAN);
+        buf.put(MAGIC_0);
+        buf.put(MAGIC_1);
+        buf.put(VERSION);
+        buf.put(MSG_AUDIO_FRAME);
+        buf.putInt(payloadLen);
+        buf.putLong(ptsUs);
+        if (aacLen > 0) {
+            buf.put(aacData);
+        }
+        buf.flip();
+        return buf;
+    }
+
     public static void writeFrame(DataOutputStream out, byte type, byte[] payload) throws IOException {
         byte[] header = new byte[8];
         header[0] = MAGIC_0;

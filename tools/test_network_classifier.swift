@@ -532,6 +532,147 @@ struct TestNetworkClassifier {
         expect(NetworkRoute.sameLan.label, "同局域网", "sameLan label")
         expect(NetworkRoute.remote.label, "远程", "remote label")
 
+        // 7. v1.0.1 SessionHealth: activity-aware heartbeat, 3s device-info timeout, O(1) FrameBufferCursor
+        print("=== YueYao v1.0.1 SessionHealth & FrameBufferCursor Tests ===")
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        expect(
+            SessionHealth.evaluateHeartbeat(
+                now: t0.addingTimeInterval(2.5),
+                lastPongDate: t0,
+                lastInboundMediaDate: t0.addingTimeInterval(2.4)
+            ),
+            .healthy,
+            "heartbeat: fresh pong & media => healthy"
+        )
+        expect(
+            SessionHealth.evaluateHeartbeat(
+                now: t0.addingTimeInterval(8.0),
+                lastPongDate: t0,
+                lastInboundMediaDate: t0.addingTimeInterval(7.75)
+            ),
+            .pongDelayedMediaActive(pongAge: 8.0, mediaAge: 0.25),
+            "heartbeat: pong >6s stale BUT media active 0.25s ago => keep alive (pongDelayedMediaActive)"
+        )
+        expect(
+            SessionHealth.evaluateHeartbeat(
+                now: t0.addingTimeInterval(12.0),
+                lastPongDate: t0.addingTimeInterval(5.0),
+                lastInboundMediaDate: t0.addingTimeInterval(11.5)
+            ),
+            .pongDelayedMediaActive(pongAge: 7.0, mediaAge: 0.5),
+            "heartbeat: pong 7s stale with active 120fps frames => keep alive"
+        )
+        expect(
+            SessionHealth.evaluateHeartbeat(
+                now: t0.addingTimeInterval(7.0),
+                lastPongDate: t0,
+                lastInboundMediaDate: t0.addingTimeInterval(0.5)
+            ),
+            .timedOut(pongAge: 7.0, mediaAge: 6.5),
+            "heartbeat: BOTH pong (7s) and media (6.5s) stale >6s => timedOut"
+        )
+        expect(
+            SessionHealth.evaluateHeartbeat(
+                now: t0.addingTimeInterval(6.0),
+                lastPongDate: t0,
+                lastInboundMediaDate: t0
+            ),
+            .healthy,
+            "heartbeat: exact boundary 6.0s is not yet >6.0s => healthy"
+        )
+
+        // Device-info 3s timeout
+        expect(
+            SessionHealth.isDeviceInfoTimedOut(now: t0.addingTimeInterval(2.9), authOkDate: t0, receivedDeviceInfo: false),
+            false,
+            "device-info timeout: 2.9s after Auth OK => not timed out"
+        )
+        expect(
+            SessionHealth.isDeviceInfoTimedOut(now: t0.addingTimeInterval(3.0), authOkDate: t0, receivedDeviceInfo: false),
+            true,
+            "device-info timeout: >=3.0s after Auth OK without device-info => timed out"
+        )
+        expect(
+            SessionHealth.isDeviceInfoTimedOut(now: t0.addingTimeInterval(10.0), authOkDate: t0, receivedDeviceInfo: true),
+            false,
+            "device-info timeout: already received device-info => never times out"
+        )
+
+        // O(1) FrameBufferCursor: partial chunks, coalesced frames, empty payload, compaction, invalid headers
+        func makeFrame(type: UInt8, payload: Data, version: UInt8 = 1, magic: [UInt8] = [0x52, 0x31]) -> Data {
+            var d = Data(magic)
+            d.append(version)
+            d.append(type)
+            var lenBE = UInt32(payload.count).bigEndian
+            withUnsafeBytes(of: &lenBE) { d.append(contentsOf: $0) }
+            d.append(payload)
+            return d
+        }
+
+        var cursor = FrameBufferCursor()
+        let f1 = makeFrame(type: 0x03, payload: Data([1]))
+        let f2 = makeFrame(type: 0x04, payload: Data("{\"model\":\"test\"}".utf8))
+        let f3 = makeFrame(type: 0x31, payload: Data([0, 0, 0, 7]))
+        let f4 = makeFrame(type: 0x32, payload: Data()) // 0-byte payload
+        let combined = f1 + f2 + f3 + f4
+
+        // Feed split across arbitrary small chunks (3 bytes at a time)
+        var parsed: [(UInt8, Data)] = []
+        var idx = 0
+        while idx < combined.count {
+            let end = min(combined.count, idx + 3)
+            cursor.append(Data(combined[idx..<end]))
+            idx = end
+            drainLoop: while true {
+                switch cursor.nextFrame() {
+                case .frame(let t, let p):
+                    parsed.append((t, p))
+                case .needMoreData:
+                    break drainLoop
+                default:
+                    expectTrue(false, "FrameBufferCursor valid stream error")
+                    break drainLoop
+                }
+            }
+        }
+        expect(parsed.count, 4, "FrameBufferCursor parses 4 coalesced frames split into 3B chunks")
+        expect(parsed[0].0, UInt8(0x03), "FrameBufferCursor frame 0 type == authResult")
+        expect(parsed[1].0, UInt8(0x04), "FrameBufferCursor frame 1 type == deviceInfo")
+        expect(parsed[2].0, UInt8(0x31), "FrameBufferCursor frame 2 type == pong")
+        expect(parsed[3].0, UInt8(0x32), "FrameBufferCursor frame 3 type == empty payload frame")
+        expect(parsed[3].1.count, 0, "FrameBufferCursor frame 3 payload is empty")
+        expect(cursor.unreadCount, 0, "FrameBufferCursor unreadCount returns to 0 after full drain")
+
+        // Compaction test (>64KB burst of frames)
+        var bigBurst = Data()
+        let bigPayload = Data(repeating: 0xAA, count: 20_000)
+        for seq: UInt8 in 0..<6 {
+            var p = bigPayload
+            p[0] = seq
+            bigBurst.append(makeFrame(type: 0x11, payload: p))
+        }
+        cursor.append(bigBurst)
+        var burstCount = 0
+        var burstSeqOk = true
+        while case .frame(let t, let p) = cursor.nextFrame() {
+            if t != 0x11 || p.count != 20_000 || p[0] != UInt8(burstCount) {
+                burstSeqOk = false
+            }
+            burstCount += 1
+        }
+        expect(burstCount, 6, "FrameBufferCursor drains >120KB burst across compaction threshold")
+        expectTrue(burstSeqOk, "FrameBufferCursor preserves exact byte order across compaction")
+
+        // Invalid magic & unsupported version
+        cursor.reset()
+        cursor.append(makeFrame(type: 0x01, payload: Data(), magic: [0x00, 0x00]))
+        expect(cursor.nextFrame(), .invalidMagic, "FrameBufferCursor detects invalid magic")
+
+        cursor.reset()
+        cursor.append(makeFrame(type: 0x01, payload: Data(), version: 9))
+        expect(cursor.nextFrame(), .unsupportedVersion(9), "FrameBufferCursor detects unsupported version")
+
         print("Summary: \(passed) passed, \(failed) failed")
         if failed > 0 {
             exit(1)

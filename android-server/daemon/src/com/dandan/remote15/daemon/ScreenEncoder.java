@@ -35,6 +35,7 @@ public final class ScreenEncoder {
     private final int height;
     private final int fps;
     private final int bitrateBps;
+    private volatile int dynamicBitrateBps;
     private final Listener listener;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -53,6 +54,7 @@ public final class ScreenEncoder {
         this.height = height;
         this.fps = fps;
         this.bitrateBps = bitrateBps;
+        this.dynamicBitrateBps = bitrateBps;
         this.listener = listener;
     }
 
@@ -60,6 +62,25 @@ public final class ScreenEncoder {
     public int getHeight() { return height; }
     public int getFps() { return fps; }
     public int getBitrateBps() { return bitrateBps; }
+    public int getDynamicBitrateBps() { return dynamicBitrateBps; }
+
+    public void setDynamicBitrateBps(int targetBps) {
+        int clamped = Math.max(500_000, Math.min(bitrateBps, targetBps));
+        if (clamped == this.dynamicBitrateBps) {
+            return;
+        }
+        MediaCodec mc = this.codec;
+        if (mc != null && running.get()) {
+            try {
+                Bundle params = new Bundle();
+                params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped);
+                mc.setParameters(params);
+                this.dynamicBitrateBps = clamped;
+            } catch (Throwable t) {
+                Remote15Daemon.log("WARN: setDynamicBitrateBps(" + clamped + ") failed: " + t.getMessage());
+            }
+        }
+    }
 
     public void start() throws Exception {
         if (!running.compareAndSet(false, true)) {
