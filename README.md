@@ -16,13 +16,13 @@
 
 与依赖电脑运行 ADB 转发的传统投屏不同，月遥将服务端常驻在安卓本机，iPhone 无需实现 ADB 协议即可直接控制手机。
 
-## 正式发布：v1.0.0
+## 正式发布：v1.0.1
 
-首个正式版 **v1.0.0**（iOS `1.0.0 (5)` / 安卓守护端 `1.0.0` / KernelSU 模块 `1.0.0`，`versionCode=5`）已发布，完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+最新版本 **v1.0.1**（iOS `1.0.1 (6)` / 安卓守护端 `1.0.1` / KernelSU 模块 `1.0.1`，`versionCode=6`）已发布，重点修复同局域网 **原画 @120 fps + 音频** 高负载下心跳被视频流饿死断连、以及异常断开后重连卡在 `Auth OK` 收不到 `device-info` 的问题，完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-- **主要功能**：H.264 硬件编码低延迟控屏、**原画 / 720p / 480p** 三档画质与 **30 / 60 / 90 / 120 fps** 四档帧率切换、48 kHz **AAC-LC** 系统音频、整段中文上屏与双向剪贴板、真多点触控捏合缩放、**同局域网自动判定与首页缓存预判修复**（经 Tailscale 回家连接前首页与历史卡片即显示同局域网与原画/120fps/有声默认项，换网自动失效回退）、持久伪熄屏、主机历史记录、性能统计浮层、可拖动边缘吸附悬浮工具栏、诊断日志导出、Token `HMAC-SHA256` 鉴权与 KernelSU root 开机自启模块。
+- **主要功能**：H.264 硬件编码低延迟控屏、**原画 / 720p / 480p** 三档画质与 **30 / 60 / 90 / 120 fps** 四档帧率切换、48 kHz **AAC-LC** 系统音频、整段中文上屏与双向剪贴板、真多点触控捏合缩放、**优先级非阻塞流控与关键帧感知丢帧 + 僵尸会话即时抢占**、**同局域网自动判定与首页缓存预判**、持久伪熄屏、主机历史记录、性能统计浮层、可拖动边缘吸附悬浮工具栏、诊断日志导出、Token `HMAC-SHA256` 鉴权与 KernelSU root 开机自启模块。
 - **安装方式**：
-  1. **iPhone 客户端**：在 [GitHub Releases (`v1.0.0`)](https://github.com/mihua17/YueYao/releases/tag/v1.0.0) 下载未签名 **`YueYao.ipa`**（或通过手动 `workflow_dispatch` 触发 CI 构建），使用 AltStore / SideStore / Sideloadly 自签安装并信任证书。
+  1. **iPhone 客户端**：在 [GitHub Releases (`v1.0.1`)](https://github.com/mihua17/YueYao/releases/tag/v1.0.1) 下载未签名 **`YueYao.ipa`**（或通过手动 `workflow_dispatch` 触发 CI 构建），使用 AltStore / SideStore / Sideloadly 自签安装并信任证书。
   2. **安卓服务端（推荐 KernelSU 模块）**：将 `YueYao-ksu-module.zip` 放入手机 `/sdcard/Download/YueYao-ksu-module.zip`，在 KernelSU 管理器中本地刷入并重启手机即可 root 自启。
   3. **Token 与连接**：在手机 `/data/local/tmp/remote15-token`（权限 `600`）写入 `<your-token>`，iPhone 端主机填入 `<phone-lan-ip>` 或 `<tailscale-ip>`、端口 `28183`、粘贴 `<your-token>` 连接。
 - **已知限制摘要**：仅限局域网或 Tailscale 内网使用（严禁端口转发到公网）；锁屏时拒绝输入注入不绕过锁屏；真 `sysfs` 背光 0 伪熄屏需要刷入 KernelSU root 模块；未签名 IPA 需个人证书自签并按期续签（详见下方 [已知限制](#已知限制)）。
