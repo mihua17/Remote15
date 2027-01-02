@@ -1,8 +1,5 @@
 package com.dandan.remote15.daemon;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
-
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -10,14 +7,22 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Per-session bidirectional file transfer handler (YueYao v1.1.0+).
@@ -30,20 +35,25 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * - Outbound file chunks are written via SessionWriter P3 lowest-priority bounded queue + receiver
  *   sliding-window credit ACKs so heartbeat/video/audio are never starved.
  * - Streaming SHA-256 verification on both ends and resume via deterministic `.yueyao-*.part` files.
+ * - Pure-JDK implementation (zero Android framework / org.json dependencies) for direct JVM testing.
  */
 public final class FileTransferSession {
     private static final long CREDIT_WAIT_SLICE_MS = 100L;
     private static final long CREDIT_STALL_TIMEOUT_MS = 30_000L;
     private static final long WRITER_ENQUEUE_TIMEOUT_MS = 250L;
+    private static final int MAX_RECENT_CANCELLED_IDS = 64;
 
     private final String peer;
-    private final DeviceState deviceState;
+    private final BooleanSupplier keyguardLockedSupplier;
     private final SessionWriter writer;
     private final File transferDir;
+    private final Consumer<String> logger;
+    private final long creditStallTimeoutMs;
 
     private final ExecutorService recvExecutor;
     private final ExecutorService sendExecutor;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final ConcurrentHashMap<Long, Long> recentlyCancelledIds = new ConcurrentHashMap<>();
 
     // Upload (Client -> Android) state, accessed on recvExecutor (guarded by uploadLock for cancel/close)
     private final Object uploadLock = new Object();
@@ -54,7 +64,7 @@ public final class FileTransferSession {
     private OutboundDownload activeDownload = null;
 
     private static final class InboundUpload {
-        final int transferId;
+        final long transferId;
         final String safeName;
         final long totalSize;
         final String expectedSha256;
@@ -67,7 +77,7 @@ public final class FileTransferSession {
         volatile boolean cancelled = false;
 
         InboundUpload(
-                int transferId,
+                long transferId,
                 String safeName,
                 long totalSize,
                 String expectedSha256,
@@ -91,7 +101,7 @@ public final class FileTransferSession {
     }
 
     private static final class OutboundDownload {
-        final int transferId;
+        final long transferId;
         final File file;
         final String safeName;
         final long totalSize;
@@ -105,7 +115,7 @@ public final class FileTransferSession {
         volatile boolean cancelled = false;
         volatile boolean finishedSending = false;
 
-        OutboundDownload(int transferId, File file, String safeName, long totalSize, String sha256, int chunkSize) {
+        OutboundDownload(long transferId, File file, String safeName, long totalSize, String sha256, int chunkSize) {
             this.transferId = transferId;
             this.file = file;
             this.safeName = safeName;
@@ -115,15 +125,34 @@ public final class FileTransferSession {
         }
     }
 
-    public FileTransferSession(String peer, DeviceState deviceState, SessionWriter writer) {
-        this(peer, deviceState, writer, resolveTransferDir());
+    public FileTransferSession(String peer, BooleanSupplier keyguardLockedSupplier, SessionWriter writer, Consumer<String> logger) {
+        this(peer, keyguardLockedSupplier, writer, resolveTransferDir(), logger, CREDIT_STALL_TIMEOUT_MS);
     }
 
-    public FileTransferSession(String peer, DeviceState deviceState, SessionWriter writer, File transferDir) {
+    public FileTransferSession(
+            String peer,
+            BooleanSupplier keyguardLockedSupplier,
+            SessionWriter writer,
+            File transferDir,
+            Consumer<String> logger
+    ) {
+        this(peer, keyguardLockedSupplier, writer, transferDir, logger, CREDIT_STALL_TIMEOUT_MS);
+    }
+
+    public FileTransferSession(
+            String peer,
+            BooleanSupplier keyguardLockedSupplier,
+            SessionWriter writer,
+            File transferDir,
+            Consumer<String> logger,
+            long creditStallTimeoutMs
+    ) {
         this.peer = peer;
-        this.deviceState = deviceState;
+        this.keyguardLockedSupplier = keyguardLockedSupplier != null ? keyguardLockedSupplier : () -> false;
         this.writer = writer;
         this.transferDir = transferDir;
+        this.logger = logger != null ? logger : msg -> {};
+        this.creditStallTimeoutMs = Math.max(200L, creditStallTimeoutMs);
         this.recvExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "remote15-frecv-" + peer);
             t.setDaemon(true);
@@ -142,6 +171,26 @@ public final class FileTransferSession {
             return new File(prop.trim());
         }
         return new File(FileTransferHelper.DEFAULT_TRANSFER_DIR);
+    }
+
+    private void log(String msg) {
+        try {
+            logger.accept(msg);
+        } catch (Throwable ignored) {}
+    }
+
+    private void recordCancelledId(long transferId) {
+        if (!FileTransferHelper.isValidTransferId(transferId)) {
+            return;
+        }
+        if (recentlyCancelledIds.size() >= MAX_RECENT_CANCELLED_IDS) {
+            recentlyCancelledIds.clear();
+        }
+        recentlyCancelledIds.put(transferId, System.currentTimeMillis());
+    }
+
+    private boolean isCancelledId(long transferId) {
+        return recentlyCancelledIds.containsKey(transferId);
     }
 
     public void handleListRequest() {
@@ -170,20 +219,23 @@ public final class FileTransferSession {
     public void handleFileAccept(byte[] payload) {
         if (closed.get() || payload == null) return;
         try {
-            JSONObject obj = new JSONObject(new String(payload, StandardCharsets.UTF_8));
-            int transferId = obj.optInt("transferId", -1);
-            boolean ok = obj.optBoolean("ok", false);
-            long offset = Math.max(0L, obj.optLong("offset", 0L));
-            int window = FileTransferHelper.clampWindowChunks(obj.optInt("windowChunks", FileTransferHelper.DEFAULT_WINDOW_CHUNKS));
+            Map<String, Object> obj = FileTransferJson.parseObject(new String(payload, StandardCharsets.UTF_8));
+            long transferId = FileTransferJson.optLong(obj, "transferId", -1L);
+            boolean ok = FileTransferJson.optBoolean(obj, "ok", false);
+            long offset = FileTransferJson.optLong(obj, "offset", 0L);
+            int window = FileTransferHelper.clampWindowChunks(
+                    FileTransferJson.optInt(obj, "windowChunks", FileTransferHelper.DEFAULT_WINDOW_CHUNKS)
+            );
 
             OutboundDownload dlToStart = null;
+            String cancelReason = null;
             synchronized (downloadLock) {
                 if (activeDownload == null || activeDownload.transferId != transferId) {
                     return;
                 }
                 if (!ok) {
-                    String detail = obj.optString("detail", "rejected");
-                    Remote15Daemon.log("File download rejected (" + peer + ", id=" + transferId + "): " + detail);
+                    String detail = FileTransferJson.optString(obj, "detail", "rejected");
+                    log("File download rejected (" + peer + ", id=" + transferId + "): " + detail);
                     activeDownload.cancelled = true;
                     activeDownload = null;
                     downloadLock.notifyAll();
@@ -192,13 +244,30 @@ public final class FileTransferSession {
                 if (activeDownload.accepted) {
                     return;
                 }
-                long clampedOffset = Math.min(offset, activeDownload.totalSize);
-                activeDownload.accepted = true;
-                activeDownload.windowChunks = window;
-                activeDownload.ackedBytes = clampedOffset;
-                activeDownload.sentBytes = clampedOffset;
-                dlToStart = activeDownload;
-                downloadLock.notifyAll();
+                if (keyguardLockedSupplier.getAsBoolean()) {
+                    activeDownload.cancelled = true;
+                    activeDownload = null;
+                    downloadLock.notifyAll();
+                    cancelReason = "device-locked";
+                } else if (offset < 0L || offset > activeDownload.totalSize) {
+                    activeDownload.cancelled = true;
+                    activeDownload = null;
+                    downloadLock.notifyAll();
+                    cancelReason = "invalid-offset";
+                } else {
+                    activeDownload.accepted = true;
+                    activeDownload.windowChunks = window;
+                    activeDownload.ackedBytes = offset;
+                    activeDownload.sentBytes = offset;
+                    dlToStart = activeDownload;
+                    downloadLock.notifyAll();
+                }
+            }
+
+            if (cancelReason != null) {
+                writer.clearFileQueue();
+                sendFileCancel(transferId, cancelReason);
+                return;
             }
 
             if (dlToStart != null) {
@@ -207,7 +276,7 @@ public final class FileTransferSession {
                 sendExecutor.execute(() -> streamOutboundFile(dl, startOffset));
             }
         } catch (Throwable t) {
-            Remote15Daemon.log("WARN: invalid file-accept (" + peer + "): " + t.getMessage());
+            log("WARN: invalid file-accept (" + peer + "): " + t.getMessage());
         }
     }
 
@@ -217,14 +286,16 @@ public final class FileTransferSession {
     public void handleFileAck(byte[] payload) {
         if (closed.get() || payload == null) return;
         try {
-            JSONObject obj = new JSONObject(new String(payload, StandardCharsets.UTF_8));
-            int transferId = obj.optInt("transferId", -1);
-            long acked = obj.optLong("receivedBytes", obj.optLong("nextOffset", -1L));
+            Map<String, Object> obj = FileTransferJson.parseObject(new String(payload, StandardCharsets.UTF_8));
+            long transferId = FileTransferJson.optLong(obj, "transferId", -1L);
+            long acked = FileTransferJson.optLong(obj, "receivedBytes",
+                    FileTransferJson.optLong(obj, "nextOffset", -1L));
             if (acked < 0L) return;
             synchronized (downloadLock) {
                 if (activeDownload != null && activeDownload.transferId == transferId) {
-                    if (acked > activeDownload.ackedBytes) {
-                        activeDownload.ackedBytes = acked;
+                    long clampedAck = Math.min(acked, activeDownload.totalSize);
+                    if (clampedAck > activeDownload.ackedBytes) {
+                        activeDownload.ackedBytes = clampedAck;
                     }
                     downloadLock.notifyAll();
                 }
@@ -235,15 +306,15 @@ public final class FileTransferSession {
     public void handleFileDone(byte[] payload) {
         if (closed.get() || payload == null) return;
         try {
-            JSONObject obj = new JSONObject(new String(payload, StandardCharsets.UTF_8));
-            int transferId = obj.optInt("transferId", -1);
-            boolean ok = obj.optBoolean("ok", false);
-            String detail = obj.optString("detail", "");
+            Map<String, Object> obj = FileTransferJson.parseObject(new String(payload, StandardCharsets.UTF_8));
+            long transferId = FileTransferJson.optLong(obj, "transferId", -1L);
+            boolean ok = FileTransferJson.optBoolean(obj, "ok", false);
+            String detail = FileTransferJson.optString(obj, "detail", "");
             synchronized (downloadLock) {
                 if (activeDownload != null && activeDownload.transferId == transferId) {
                     long elapsedMs = Math.max(1L, System.currentTimeMillis() - activeDownload.startMs);
                     double mbps = (activeDownload.totalSize / (1024.0 * 1024.0)) / (elapsedMs / 1000.0);
-                    Remote15Daemon.log(String.format(
+                    log(String.format(
                             Locale.US,
                             "File download finished (%s, id=%d, name=%s, size=%dB, %.2fs, %.2f MB/s, ok=%s%s)",
                             peer, transferId, activeDownload.safeName, activeDownload.totalSize,
@@ -258,33 +329,39 @@ public final class FileTransferSession {
 
     public void handleFileCancel(byte[] payload) {
         if (closed.get()) return;
-        int transferId = -1;
+        long transferId = -1L;
         String reason = "client-cancelled";
         try {
             if (payload != null && payload.length > 0) {
-                JSONObject obj = new JSONObject(new String(payload, StandardCharsets.UTF_8));
-                transferId = obj.optInt("transferId", -1);
-                reason = obj.optString("reason", reason);
+                Map<String, Object> obj = FileTransferJson.parseObject(new String(payload, StandardCharsets.UTF_8));
+                transferId = FileTransferJson.optLong(obj, "transferId", -1L);
+                reason = FileTransferJson.optString(obj, "reason", reason);
             }
         } catch (Throwable ignored) {}
 
+        recordCancelledId(transferId);
+
         // Cancel outbound download immediately (non-blocking)
+        boolean clearedDownload = false;
         synchronized (downloadLock) {
-            if (activeDownload != null && (transferId < 0 || activeDownload.transferId == transferId)) {
-                Remote15Daemon.log("File download cancelled (" + peer + ", id=" + activeDownload.transferId
+            if (activeDownload != null && (transferId < 0L || activeDownload.transferId == transferId)) {
+                log("File download cancelled (" + peer + ", id=" + activeDownload.transferId
                         + ", reason=" + reason + ")");
                 activeDownload.cancelled = true;
                 activeDownload = null;
-                writer.clearFileQueue();
+                clearedDownload = true;
                 downloadLock.notifyAll();
             }
         }
+        if (clearedDownload) {
+            writer.clearFileQueue();
+        }
 
         // Cancel inbound upload and delete .part on explicit cancel
-        final int targetId = transferId;
+        final long targetId = transferId;
         final String cancelReason = reason;
         synchronized (uploadLock) {
-            if (activeUpload != null && (targetId < 0 || activeUpload.transferId == targetId)) {
+            if (activeUpload != null && (targetId < 0L || activeUpload.transferId == targetId)) {
                 activeUpload.cancelled = true;
             }
         }
@@ -330,7 +407,7 @@ public final class FileTransferSession {
 
     private void doListFiles() {
         try {
-            if (deviceState.isKeyguardLocked()) {
+            if (keyguardLockedSupplier.getAsBoolean()) {
                 sendListResp(false, null, "device-locked");
                 return;
             }
@@ -339,6 +416,12 @@ public final class FileTransferSession {
                 sendListResp(false, null, "storage-unavailable");
                 return;
             }
+            File keepPart;
+            synchronized (uploadLock) {
+                keepPart = activeUpload != null ? activeUpload.partFile : null;
+            }
+            FileTransferHelper.pruneStalePartFiles(dir, FileTransferHelper.DEFAULT_STALE_PART_MAX_AGE_MS, keepPart);
+
             File[] children = dir.listFiles();
             if (children == null) {
                 sendListResp(false, null, "storage-list-failed");
@@ -350,40 +433,46 @@ public final class FileTransferSession {
                     return Long.compare(b.lastModified(), a.lastModified());
                 }
             });
-            JSONArray files = new JSONArray();
+            List<Object> files = new ArrayList<>();
             for (File f : children) {
-                if (!f.isFile()) continue;
+                if (Files.isSymbolicLink(f.toPath()) || !f.isFile()) continue;
                 String name = f.getName();
                 if (name.startsWith(".")) continue; // exclude hidden .yueyao-*.part staging files
-                JSONObject item = new JSONObject();
+                Map<String, Object> item = new LinkedHashMap<>();
                 item.put("name", name);
                 item.put("size", f.length());
                 item.put("mtimeMs", f.lastModified());
-                files.put(item);
+                files.add(item);
             }
             sendListResp(true, files, "ok");
         } catch (Throwable t) {
-            Remote15Daemon.log("WARN: file-list failed (" + peer + "): " + t.getMessage());
+            log("WARN: file-list failed (" + peer + "): " + t.getMessage());
             sendListResp(false, null, t.getClass().getSimpleName() + ": " + t.getMessage());
         }
     }
 
     private void doInboundOffer(byte[] payload) {
-        int transferId = -1;
+        long transferId = -1L;
         try {
-            JSONObject obj = new JSONObject(new String(payload, StandardCharsets.UTF_8));
-            transferId = obj.optInt("transferId", -1);
-            String rawName = obj.optString("name", "");
-            long size = obj.optLong("size", -1L);
-            String sha256 = obj.optString("sha256", "").trim().toLowerCase(Locale.US);
-            boolean overwrite = obj.optBoolean("overwrite", false);
+            Map<String, Object> obj = FileTransferJson.parseObject(new String(payload, StandardCharsets.UTF_8));
+            transferId = FileTransferJson.optLong(obj, "transferId", -1L);
+            String rawName = FileTransferJson.optString(obj, "name", "");
+            long size = FileTransferJson.optLong(obj, "size", -1L);
+            String sha256 = FileTransferJson.optString(obj, "sha256", "").trim().toLowerCase(Locale.US);
+            boolean overwrite = FileTransferJson.optBoolean(obj, "overwrite", false);
 
-            if (deviceState.isKeyguardLocked()) {
+            if (keyguardLockedSupplier.getAsBoolean()) {
                 sendFileAccept(transferId, false, 0L, false, "", "device-locked");
                 return;
             }
-            if (transferId < 0 || size < 0L || !FileTransferHelper.isValidSha256Hex(sha256)) {
+            if (!FileTransferHelper.isValidTransferId(transferId)
+                    || size < 0L
+                    || !FileTransferHelper.isValidSha256Hex(sha256)) {
                 sendFileAccept(transferId, false, 0L, false, "", "invalid-offer");
+                return;
+            }
+            if (isCancelledId(transferId)) {
+                recentlyCancelledIds.remove(transferId);
                 return;
             }
             String safeName = FileTransferHelper.sanitizeFileName(rawName);
@@ -403,24 +492,73 @@ public final class FileTransferSession {
             }
 
             // Close any stale previous upload (keep its .part if different file)
-            cancelActiveUpload(-1, "replaced-by-new-offer", false);
+            cancelActiveUpload(-1L, "replaced-by-new-offer", false);
 
             File partFile = FileTransferHelper.stagingPartFile(dir, sha256, safeName);
+            if (!FileTransferHelper.isSafeStagingPartFile(dir, partFile)) {
+                sendFileAccept(transferId, false, 0L, false, "", "invalid-path");
+                return;
+            }
+            FileTransferHelper.pruneStalePartFiles(dir, FileTransferHelper.DEFAULT_STALE_PART_MAX_AGE_MS, partFile);
+
             MessageDigest md = FileTransferHelper.newSha256();
             long resumeOffset = 0L;
             boolean resumed = false;
+            final long tidFinal = transferId;
 
-            if (size > 0 && partFile.isFile()) {
+            if (size > 0L && partFile.isFile()) {
                 long existing = partFile.length();
                 if (existing > 0L && existing < size) {
-                    FileTransferHelper.feedFileIntoDigest(partFile, md, existing);
-                    resumeOffset = existing;
-                    resumed = true;
+                    long hashed = FileTransferHelper.feedFileIntoDigest(
+                            partFile, md, existing, () -> closed.get() || isCancelledId(tidFinal)
+                    );
+                    if (hashed < 0L) {
+                        recentlyCancelledIds.remove(tidFinal);
+                        return;
+                    }
+                    resumeOffset = hashed;
+                    resumed = resumeOffset > 0L;
+                } else if (existing == size) {
+                    // Complete .part left over from a disconnect right before file-done:
+                    // verify SHA-256; if valid, finalize immediately, otherwise discard corrupted .part.
+                    MessageDigest verifyMd = FileTransferHelper.newSha256();
+                    long hashed = FileTransferHelper.feedFileIntoDigest(
+                            partFile, verifyMd, size, () -> closed.get() || isCancelledId(tidFinal)
+                    );
+                    if (hashed < 0L) {
+                        recentlyCancelledIds.remove(tidFinal);
+                        return;
+                    }
+                    String existingSha = FileTransferHelper.toHex(verifyMd.digest());
+                    if (existingSha.equalsIgnoreCase(sha256)) {
+                        log(String.format(
+                                Locale.US,
+                                "File upload already complete in .part (%s, id=%d, name=%s, size=%dB)",
+                                peer, transferId, safeName, size
+                        ));
+                        sendFileAccept(transferId, true, size, true, targetPreview.getName(), "ok");
+                        finalizeCompletedPart(transferId, safeName, size, overwrite, partFile, existingSha, System.currentTimeMillis());
+                        return;
+                    } else {
+                        partFile.delete();
+                    }
                 } else {
                     partFile.delete();
                 }
             } else if (partFile.exists()) {
                 partFile.delete();
+            }
+
+            long remainingBytes = Math.max(0L, size - resumeOffset);
+            long usableSpace = dir.getUsableSpace();
+            if (usableSpace > 0L && remainingBytes > usableSpace) {
+                sendFileAccept(transferId, false, 0L, false, "", "insufficient-space");
+                return;
+            }
+
+            if (closed.get() || isCancelledId(transferId)) {
+                recentlyCancelledIds.remove(transferId);
+                return;
             }
 
             FileOutputStream fos = new FileOutputStream(partFile, resumed);
@@ -431,7 +569,7 @@ public final class FileTransferSession {
                 activeUpload = up;
             }
 
-            Remote15Daemon.log(String.format(
+            log(String.format(
                     Locale.US,
                     "File upload accepted (%s, id=%d, name=%s, size=%dB, offset=%dB, resumed=%s)",
                     peer, transferId, safeName, size, resumeOffset, resumed
@@ -442,7 +580,7 @@ public final class FileTransferSession {
                 finalizeInboundUpload(up);
             }
         } catch (Throwable t) {
-            Remote15Daemon.log("WARN: file-offer handling failed (" + peer + "): " + t.getMessage());
+            log("WARN: file-offer handling failed (" + peer + "): " + t.getMessage());
             sendFileAccept(transferId, false, 0L, false, "", t.getClass().getSimpleName() + ": " + t.getMessage());
         }
     }
@@ -452,7 +590,7 @@ public final class FileTransferSession {
             return;
         }
         ByteBuffer hdr = ByteBuffer.wrap(payload, 0, 12).order(ByteOrder.BIG_ENDIAN);
-        int transferId = hdr.getInt();
+        long transferId = hdr.getInt() & 0xFFFFFFFFL;
         long offset = hdr.getLong();
         int dataLen = payload.length - 12;
 
@@ -464,8 +602,22 @@ public final class FileTransferSession {
             return;
         }
 
+        if (keyguardLockedSupplier.getAsBoolean()) {
+            log("File upload aborted due to device lock (" + peer + ", id=" + transferId + ")");
+            sendFileDone(transferId, false, "", up.receivedBytes, "", "device-locked");
+            cancelActiveUpload(transferId, "device-locked", false);
+            return;
+        }
+
+        if (dataLen == 0 && up.totalSize > 0L) {
+            log("WARN: empty file-chunk for non-empty upload (" + peer + ", id=" + transferId + ")");
+            sendFileDone(transferId, false, "", up.receivedBytes, "", "invalid-chunk");
+            cancelActiveUpload(transferId, "invalid-chunk", true);
+            return;
+        }
+
         if (offset != up.receivedBytes || dataLen < 0 || up.receivedBytes + dataLen > up.totalSize) {
-            Remote15Daemon.log("WARN: file-chunk offset/size mismatch (" + peer + ", id=" + transferId
+            log("WARN: file-chunk offset/size mismatch (" + peer + ", id=" + transferId
                     + ", expected=" + up.receivedBytes + ", got=" + offset + ", len=" + dataLen + ")");
             sendFileDone(transferId, false, "", up.receivedBytes, "", "offset-mismatch");
             cancelActiveUpload(transferId, "offset-mismatch", true);
@@ -483,62 +635,78 @@ public final class FileTransferSession {
                 finalizeInboundUpload(up);
             }
         } catch (Throwable t) {
-            Remote15Daemon.log("WARN: file-chunk write error (" + peer + ", id=" + transferId + "): " + t.getMessage());
+            log("WARN: file-chunk write error (" + peer + ", id=" + transferId + "): " + t.getMessage());
             sendFileDone(transferId, false, "", up.receivedBytes, "", "io-error: " + t.getMessage());
             cancelActiveUpload(transferId, "io-error", false);
         }
     }
 
     private void finalizeInboundUpload(InboundUpload up) {
-        closeQuietly(up.fos);
-        up.fos = null;
         synchronized (uploadLock) {
             if (activeUpload == up) {
                 activeUpload = null;
             }
         }
+        FileOutputStream fos = up.fos;
+        up.fos = null;
+        if (fos != null) {
+            try {
+                fos.flush();
+                fos.close();
+            } catch (IOException e) {
+                up.partFile.delete();
+                log("WARN: file upload close/flush failed (" + peer + ", id=" + up.transferId + "): " + e.getMessage());
+                sendFileDone(up.transferId, false, "", up.receivedBytes, "", "io-error: " + e.getMessage());
+                return;
+            }
+        }
+
         String actualSha = FileTransferHelper.toHex(up.digest.digest());
         if (!actualSha.equalsIgnoreCase(up.expectedSha256)) {
             up.partFile.delete();
-            Remote15Daemon.log("WARN: file upload SHA-256 mismatch (" + peer + ", id=" + up.transferId
+            log("WARN: file upload SHA-256 mismatch (" + peer + ", id=" + up.transferId
                     + ", expected=" + up.expectedSha256 + ", actual=" + actualSha + ")");
             sendFileDone(up.transferId, false, actualSha, up.receivedBytes, "", "sha256-mismatch");
             return;
         }
 
+        finalizeCompletedPart(up.transferId, up.safeName, up.totalSize, up.overwrite, up.partFile, actualSha, up.startMs);
+    }
+
+    private void finalizeCompletedPart(
+            long transferId,
+            String safeName,
+            long totalSize,
+            boolean overwrite,
+            File partFile,
+            String actualSha,
+            long startMs
+    ) {
         try {
-            File target = FileTransferHelper.resolveTargetFile(transferDir, up.safeName, up.overwrite);
+            File target = FileTransferHelper.movePartToTarget(partFile, transferDir, safeName, overwrite);
             if (target == null) {
-                up.partFile.delete();
-                sendFileDone(up.transferId, false, actualSha, up.receivedBytes, "", "target-resolve-failed");
+                partFile.delete();
+                sendFileDone(transferId, false, actualSha, totalSize, "", "rename-failed");
                 return;
             }
-            if (up.overwrite && target.exists()) {
-                target.delete();
-            }
-            if (!up.partFile.renameTo(target)) {
-                up.partFile.delete();
-                sendFileDone(up.transferId, false, actualSha, up.receivedBytes, "", "rename-failed");
-                return;
-            }
-            long elapsedMs = Math.max(1L, System.currentTimeMillis() - up.startMs);
-            double mbps = (up.totalSize / (1024.0 * 1024.0)) / (elapsedMs / 1000.0);
-            Remote15Daemon.log(String.format(
+            long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
+            double mbps = (totalSize / (1024.0 * 1024.0)) / (elapsedMs / 1000.0);
+            log(String.format(
                     Locale.US,
                     "File upload complete (%s, id=%d, saved=%s, size=%dB, %.2fs, %.2f MB/s, sha256=OK)",
-                    peer, up.transferId, target.getName(), up.totalSize, elapsedMs / 1000.0, mbps
+                    peer, transferId, target.getName(), totalSize, elapsedMs / 1000.0, mbps
             ));
-            sendFileDone(up.transferId, true, actualSha, up.totalSize, target.getName(), "ok");
+            sendFileDone(transferId, true, actualSha, totalSize, target.getName(), "ok");
         } catch (Throwable t) {
-            up.partFile.delete();
-            sendFileDone(up.transferId, false, actualSha, up.receivedBytes, "", "finalize-error: " + t.getMessage());
+            partFile.delete();
+            sendFileDone(transferId, false, actualSha, totalSize, "", "finalize-error: " + t.getMessage());
         }
     }
 
-    private void cancelActiveUpload(int targetId, String reason, boolean deletePart) {
+    private void cancelActiveUpload(long targetId, String reason, boolean deletePart) {
         InboundUpload prev;
         synchronized (uploadLock) {
-            if (activeUpload == null || (targetId >= 0 && activeUpload.transferId != targetId)) {
+            if (activeUpload == null || (targetId >= 0L && activeUpload.transferId != targetId)) {
                 return;
             }
             prev = activeUpload;
@@ -550,20 +718,30 @@ public final class FileTransferSession {
         if (deletePart && prev.partFile.exists()) {
             prev.partFile.delete();
         }
-        Remote15Daemon.log("File upload closed (" + peer + ", id=" + prev.transferId
+        log("File upload closed (" + peer + ", id=" + prev.transferId
                 + ", reason=" + reason + ", deletedPart=" + deletePart + ")");
     }
 
     private void doOutboundGet(byte[] payload) {
-        int transferId = -1;
+        long transferId = -1L;
         try {
-            JSONObject obj = new JSONObject(new String(payload, StandardCharsets.UTF_8));
-            transferId = obj.optInt("transferId", -1);
-            String rawName = obj.optString("name", "");
-            int chunkSize = FileTransferHelper.clampChunkSize(obj.optInt("chunkSize", FileTransferHelper.DEFAULT_CHUNK_SIZE));
+            Map<String, Object> obj = FileTransferJson.parseObject(new String(payload, StandardCharsets.UTF_8));
+            transferId = FileTransferJson.optLong(obj, "transferId", -1L);
+            String rawName = FileTransferJson.optString(obj, "name", "");
+            int chunkSize = FileTransferHelper.clampChunkSize(
+                    FileTransferJson.optInt(obj, "chunkSize", FileTransferHelper.DEFAULT_CHUNK_SIZE)
+            );
 
-            if (deviceState.isKeyguardLocked()) {
+            if (keyguardLockedSupplier.getAsBoolean()) {
                 sendFileCancel(transferId, "device-locked");
+                return;
+            }
+            if (!FileTransferHelper.isValidTransferId(transferId)) {
+                sendFileCancel(transferId, "invalid-request");
+                return;
+            }
+            if (isCancelledId(transferId)) {
+                recentlyCancelledIds.remove(transferId);
                 return;
             }
             File dir = ensureWritableTransferDir();
@@ -578,32 +756,52 @@ public final class FileTransferSession {
             }
 
             long size = file.length();
-            String sha256 = FileTransferHelper.computeFileSha256(file);
+            final long tidFinal = transferId;
+            String sha256 = FileTransferHelper.computeFileSha256(file, () -> closed.get() || isCancelledId(tidFinal));
+            if (sha256 == null || closed.get() || isCancelledId(transferId)) {
+                recentlyCancelledIds.remove(transferId);
+                return;
+            }
+            // Re-check lock state after potentially long SHA-256 hash
+            if (keyguardLockedSupplier.getAsBoolean()) {
+                sendFileCancel(transferId, "device-locked");
+                return;
+            }
+            // Re-check file size stability after hashing
+            if (file.length() != size) {
+                sendFileCancel(transferId, "file-changed");
+                return;
+            }
+
             OutboundDownload dl = new OutboundDownload(transferId, file, file.getName(), size, sha256, chunkSize);
 
+            boolean replacedPrev = false;
             synchronized (downloadLock) {
                 if (activeDownload != null) {
                     activeDownload.cancelled = true;
-                    writer.clearFileQueue();
+                    replacedPrev = true;
                 }
                 activeDownload = dl;
                 downloadLock.notifyAll();
             }
+            if (replacedPrev) {
+                writer.clearFileQueue();
+            }
 
-            JSONObject offer = new JSONObject();
+            Map<String, Object> offer = new LinkedHashMap<>();
             offer.put("transferId", transferId);
             offer.put("name", dl.safeName);
             offer.put("size", size);
             offer.put("sha256", sha256);
             offer.put("chunkSize", chunkSize);
-            writer.enqueueControl(Protocol.MSG_FILE_OFFER, offer.toString().getBytes(StandardCharsets.UTF_8));
-            Remote15Daemon.log(String.format(
+            writer.enqueueControl(Protocol.MSG_FILE_OFFER, FileTransferJson.encodeObject(offer).getBytes(StandardCharsets.UTF_8));
+            log(String.format(
                     Locale.US,
                     "File download offered (%s, id=%d, name=%s, size=%dB, chunk=%dB)",
                     peer, transferId, dl.safeName, size, chunkSize
             ));
         } catch (Throwable t) {
-            Remote15Daemon.log("WARN: file-get failed (" + peer + "): " + t.getMessage());
+            log("WARN: file-get failed (" + peer + "): " + t.getMessage());
             sendFileCancel(transferId, t.getClass().getSimpleName() + ": " + t.getMessage());
         }
     }
@@ -611,6 +809,10 @@ public final class FileTransferSession {
     private void streamOutboundFile(OutboundDownload dl, long startOffset) {
         byte[] buf = new byte[dl.chunkSize];
         try (RandomAccessFile raf = new RandomAccessFile(dl.file, "r")) {
+            if (raf.length() < dl.totalSize) {
+                abortOutboundDownload(dl, "file-changed");
+                return;
+            }
             raf.seek(startOffset);
             long offset = startOffset;
             long windowBytes = (long) dl.windowChunks * (long) dl.chunkSize;
@@ -618,33 +820,62 @@ public final class FileTransferSession {
             while (!closed.get() && !dl.cancelled && offset < dl.totalSize) {
                 // Bounded in-flight credit check against receiver ACKs
                 long stallStart = System.currentTimeMillis();
+                boolean timedOut = false;
                 synchronized (downloadLock) {
                     while (!closed.get() && !dl.cancelled && (offset - dl.ackedBytes) >= windowBytes) {
-                        if (System.currentTimeMillis() - stallStart >= CREDIT_STALL_TIMEOUT_MS) {
+                        if (System.currentTimeMillis() - stallStart >= creditStallTimeoutMs) {
+                            timedOut = true;
                             dl.cancelled = true;
-                            Remote15Daemon.log("WARN: file download ACK timeout (" + peer + ", id=" + dl.transferId + ")");
-                            sendFileCancel(dl.transferId, "ack-timeout");
-                            return;
+                            if (activeDownload == dl) {
+                                activeDownload = null;
+                            }
+                            downloadLock.notifyAll();
+                            break;
                         }
                         downloadLock.wait(CREDIT_WAIT_SLICE_MS);
                     }
                 }
+                if (timedOut) {
+                    log("WARN: file download ACK timeout (" + peer + ", id=" + dl.transferId + ")");
+                    writer.clearFileQueue();
+                    sendFileCancel(dl.transferId, "ack-timeout");
+                    return;
+                }
                 if (closed.get() || dl.cancelled) {
                     return;
                 }
-
-                int read = raf.read(buf, 0, dl.chunkSize);
-                if (read <= 0) {
-                    break;
+                if (keyguardLockedSupplier.getAsBoolean()) {
+                    log("File download aborted due to device lock (" + peer + ", id=" + dl.transferId + ")");
+                    abortOutboundDownload(dl, "device-locked");
+                    return;
                 }
-                ByteBuffer pkt = Protocol.encodeFileChunkBuffer(dl.transferId, offset, buf, read);
+
+                int toRead = (int) Math.min((long) dl.chunkSize, dl.totalSize - offset);
+                int read = raf.read(buf, 0, toRead);
+                if (read <= 0) {
+                    // File shrank/truncated mid-download -> explicitly cancel instead of leaving peer hanging!
+                    abortOutboundDownload(dl, "file-changed");
+                    return;
+                }
+                ByteBuffer pkt = Protocol.encodeFileChunkBuffer((int) dl.transferId, offset, buf, read);
 
                 // Enqueue into SessionWriter P3 lowest-priority queue (yields to P0 control/pong, P1 audio, P2 video)
                 boolean enqueued = false;
+                long enqueueStallStart = System.currentTimeMillis();
                 while (!closed.get() && !dl.cancelled && !writer.isClosed()) {
+                    if (keyguardLockedSupplier.getAsBoolean()) {
+                        log("File download aborted due to device lock (" + peer + ", id=" + dl.transferId + ")");
+                        abortOutboundDownload(dl, "device-locked");
+                        return;
+                    }
                     if (writer.enqueueFileChunk(pkt, WRITER_ENQUEUE_TIMEOUT_MS)) {
                         enqueued = true;
                         break;
+                    }
+                    if (System.currentTimeMillis() - enqueueStallStart >= creditStallTimeoutMs) {
+                        log("WARN: file download writer queue stall timeout (" + peer + ", id=" + dl.transferId + ")");
+                        abortOutboundDownload(dl, "ack-timeout");
+                        return;
                     }
                 }
                 if (!enqueued) {
@@ -660,28 +891,40 @@ public final class FileTransferSession {
             Thread.currentThread().interrupt();
         } catch (Throwable t) {
             if (!closed.get() && !dl.cancelled) {
-                Remote15Daemon.log("WARN: file download stream error (" + peer + ", id=" + dl.transferId + "): " + t.getMessage());
-                sendFileCancel(dl.transferId, "io-error: " + t.getMessage());
+                log("WARN: file download stream error (" + peer + ", id=" + dl.transferId + "): " + t.getMessage());
+                abortOutboundDownload(dl, "io-error: " + t.getMessage());
             }
         }
     }
 
-    private void sendListResp(boolean ok, JSONArray files, String detail) {
+    private void abortOutboundDownload(OutboundDownload dl, String reason) {
+        synchronized (downloadLock) {
+            dl.cancelled = true;
+            if (activeDownload == dl) {
+                activeDownload = null;
+            }
+            downloadLock.notifyAll();
+        }
+        writer.clearFileQueue();
+        sendFileCancel(dl.transferId, reason);
+    }
+
+    private void sendListResp(boolean ok, List<Object> files, String detail) {
         try {
-            JSONObject obj = new JSONObject();
+            Map<String, Object> obj = new LinkedHashMap<>();
             obj.put("ok", ok);
             obj.put("dir", transferDir.getPath());
-            obj.put("files", files != null ? files : new JSONArray());
+            obj.put("files", files != null ? files : new ArrayList<>());
             if (detail != null && !detail.isEmpty()) {
                 obj.put("detail", detail);
             }
-            writer.enqueueControl(Protocol.MSG_FILE_LIST_RESP, obj.toString().getBytes(StandardCharsets.UTF_8));
+            writer.enqueueControl(Protocol.MSG_FILE_LIST_RESP, FileTransferJson.encodeObject(obj).getBytes(StandardCharsets.UTF_8));
         } catch (Throwable ignored) {}
     }
 
-    private void sendFileAccept(int transferId, boolean ok, long offset, boolean resumed, String savedName, String detail) {
+    private void sendFileAccept(long transferId, boolean ok, long offset, boolean resumed, String savedName, String detail) {
         try {
-            JSONObject obj = new JSONObject();
+            Map<String, Object> obj = new LinkedHashMap<>();
             obj.put("transferId", transferId);
             obj.put("ok", ok);
             obj.put("offset", offset);
@@ -693,24 +936,24 @@ public final class FileTransferSession {
             if (detail != null && !detail.isEmpty()) {
                 obj.put("detail", detail);
             }
-            writer.enqueueControl(Protocol.MSG_FILE_ACCEPT, obj.toString().getBytes(StandardCharsets.UTF_8));
+            writer.enqueueControl(Protocol.MSG_FILE_ACCEPT, FileTransferJson.encodeObject(obj).getBytes(StandardCharsets.UTF_8));
         } catch (Throwable ignored) {}
     }
 
-    private void sendFileAck(int transferId, long receivedBytes) {
+    private void sendFileAck(long transferId, long receivedBytes) {
         try {
-            JSONObject obj = new JSONObject();
+            Map<String, Object> obj = new LinkedHashMap<>();
             obj.put("transferId", transferId);
             obj.put("receivedBytes", receivedBytes);
             obj.put("nextOffset", receivedBytes);
             obj.put("creditChunks", 1);
-            writer.enqueueControl(Protocol.MSG_FILE_ACK, obj.toString().getBytes(StandardCharsets.UTF_8));
+            writer.enqueueControl(Protocol.MSG_FILE_ACK, FileTransferJson.encodeObject(obj).getBytes(StandardCharsets.UTF_8));
         } catch (Throwable ignored) {}
     }
 
-    private void sendFileDone(int transferId, boolean ok, String sha256, long size, String savedName, String detail) {
+    private void sendFileDone(long transferId, boolean ok, String sha256, long size, String savedName, String detail) {
         try {
-            JSONObject obj = new JSONObject();
+            Map<String, Object> obj = new LinkedHashMap<>();
             obj.put("transferId", transferId);
             obj.put("ok", ok);
             if (sha256 != null && !sha256.isEmpty()) {
@@ -723,16 +966,16 @@ public final class FileTransferSession {
             if (detail != null && !detail.isEmpty()) {
                 obj.put("detail", detail);
             }
-            writer.enqueueControl(Protocol.MSG_FILE_DONE, obj.toString().getBytes(StandardCharsets.UTF_8));
+            writer.enqueueControl(Protocol.MSG_FILE_DONE, FileTransferJson.encodeObject(obj).getBytes(StandardCharsets.UTF_8));
         } catch (Throwable ignored) {}
     }
 
-    private void sendFileCancel(int transferId, String reason) {
+    private void sendFileCancel(long transferId, String reason) {
         try {
-            JSONObject obj = new JSONObject();
+            Map<String, Object> obj = new LinkedHashMap<>();
             obj.put("transferId", transferId);
             obj.put("reason", reason != null ? reason : "cancelled");
-            writer.enqueueControl(Protocol.MSG_FILE_CANCEL, obj.toString().getBytes(StandardCharsets.UTF_8));
+            writer.enqueueControl(Protocol.MSG_FILE_CANCEL, FileTransferJson.encodeObject(obj).getBytes(StandardCharsets.UTF_8));
         } catch (Throwable ignored) {}
     }
 

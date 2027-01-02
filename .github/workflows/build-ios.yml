@@ -38,6 +38,11 @@ jobs:
             tools/test_display_layout.swift \
             -o build/test_display_layout
           ./build/test_display_layout
+          swiftc \
+            ios-client/Remote15/FileTransferRules.swift \
+            tools/test_file_transfer_rules.swift \
+            -o build/test_file_transfer_rules
+          ./build/test_file_transfer_rules
 
       - name: Install XcodeGen
         run: |

@@ -382,7 +382,7 @@ public final class Remote15Daemon {
             this.channel = channel;
             this.reader = reader;
             this.writer = new SessionWriter(channel, peer, this);
-            this.fileTransfer = new FileTransferSession(peer, deviceState, this.writer);
+            this.fileTransfer = new FileTransferSession(peer, deviceState::isKeyguardLocked, this.writer, Remote15Daemon::log);
             this.controlExecutor = Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "remote15-ctrl-" + id);
                 t.setDaemon(true);

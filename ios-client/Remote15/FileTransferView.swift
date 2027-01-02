@@ -43,6 +43,30 @@ struct FileTransferView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        if connection.deviceInfo?.isKeyguardActive == true {
+                            HStack(spacing: 8) {
+                                Image(systemName: "lock.fill")
+                                    .foregroundStyle(YueYaoTheme.warmGlow)
+                                Text("手机当前处于锁屏状态，请先在画面中解锁后再浏览或传输文件。")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(YueYaoTheme.textPrimary)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(11)
+                            .background(YueYaoTheme.warmGlow.opacity(0.18), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        } else if connection.deviceInfo != nil && connection.deviceInfo?.fileTransferSupported != true {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(YueYaoTheme.warmGlow)
+                                Text("手机端守护进程版本暂不支持文件传输，请升级安卓端至 v1.1.0 或更高版本。")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(YueYaoTheme.textPrimary)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(11)
+                            .background(YueYaoTheme.warmGlow.opacity(0.18), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
                         uploadActionCard
 
                         if let active = fileTransfer.activeTransfer {
@@ -114,8 +138,8 @@ struct FileTransferView: View {
                     if let url = urls.first {
                         fileTransfer.startUpload(pickedURL: url)
                     }
-                case .failure:
-                    break
+                case .failure(let error):
+                    fileTransfer.reportPickerError(error)
                 }
             }
             .sheet(item: $shareItem) { item in
@@ -341,6 +365,7 @@ struct FileTransferView: View {
     private var canStartTransfer: Bool {
         connection.state == .connected
             && fileTransfer.activeTransfer == nil
+            && (connection.deviceInfo?.fileTransferSupported ?? false)
             && !(connection.deviceInfo?.isKeyguardActive ?? false)
     }
 

@@ -215,6 +215,7 @@ class YueYaoSession:
         chunk_size: int = 131_072,
         overwrite: bool = True,
         stop_after_bytes: int | None = None,
+        stall_timeout_s: float = 30.0,
     ) -> dict:
         total_size = local_path.stat().st_size
         expected_sha = sha256_file(local_path)
@@ -229,30 +230,39 @@ class YueYaoSession:
         send_frame(self.sock, MSG_FILE_OFFER, json.dumps(offer).encode("utf-8"))
 
         accept = None
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + min(15.0, stall_timeout_s)
         while accept is None and time.monotonic() < deadline:
             self.maybe_send_ping(1.0)
             ev = self.poll_one(0.05)
-            if ev and ev[0] == MSG_FILE_ACCEPT:
-                obj = json.loads(ev[1].decode("utf-8"))
-                if obj.get("transferId") == transfer_id:
-                    accept = obj
+            if ev:
+                if ev[0] == MSG_FILE_ACCEPT:
+                    obj = json.loads(ev[1].decode("utf-8"))
+                    if obj.get("transferId") == transfer_id:
+                        accept = obj
+                elif ev[0] == MSG_FILE_CANCEL:
+                    raise RuntimeError(f"Upload cancelled by server: {ev[1].decode('utf-8', 'replace')}")
         if accept is None or not accept.get("ok"):
             raise RuntimeError(f"Upload rejected: {accept}")
 
         start_offset = int(accept.get("offset", 0))
+        if start_offset < 0 or start_offset > total_size:
+            send_frame(self.sock, MSG_FILE_CANCEL, json.dumps({"transferId": transfer_id, "reason": "invalid-offset"}).encode("utf-8"))
+            raise RuntimeError(f"Invalid resume offset from server: {start_offset} (size={total_size})")
         resumed = bool(accept.get("resumed", False))
-        window_chunks = int(accept.get("windowChunks", 4))
+        window_chunks = max(1, min(8, int(accept.get("windowChunks", 4))))
         window_bytes = window_chunks * chunk_size
         acked = start_offset
         sent = start_offset
 
         t0 = time.monotonic()
+        last_progress_t = t0
         done_msg = None
         with local_path.open("rb") as f:
             f.seek(start_offset)
             while done_msg is None:
                 self.maybe_send_ping(1.0)
+                if time.monotonic() - last_progress_t > stall_timeout_s:
+                    raise TimeoutError(f"Upload stalled for >{stall_timeout_s:.1f}s (sent={sent}, acked={acked})")
 
                 # Fill bounded in-flight window
                 while sent < total_size and (sent - acked) < window_bytes:
@@ -267,6 +277,7 @@ class YueYaoSession:
                     payload = struct.pack(">IQ", transfer_id, sent) + data
                     send_frame(self.sock, MSG_FILE_CHUNK, payload)
                     sent += len(data)
+                    last_progress_t = time.monotonic()
                     # Poll briefly between chunks so pings/video/acks drain smoothly
                     ev = self.poll_one(0.002)
                     if ev:
@@ -274,7 +285,10 @@ class YueYaoSession:
                         if mt == MSG_FILE_ACK:
                             a = json.loads(pl.decode("utf-8"))
                             if a.get("transferId") == transfer_id:
-                                acked = max(acked, int(a.get("receivedBytes", acked)))
+                                new_acked = max(acked, int(a.get("receivedBytes", acked)))
+                                if new_acked > acked:
+                                    acked = new_acked
+                                    last_progress_t = time.monotonic()
                         elif mt == MSG_FILE_DONE:
                             d = json.loads(pl.decode("utf-8"))
                             if d.get("transferId") == transfer_id:
@@ -300,7 +314,10 @@ class YueYaoSession:
                     if mt == MSG_FILE_ACK:
                         a = json.loads(pl.decode("utf-8"))
                         if a.get("transferId") == transfer_id:
-                            acked = max(acked, int(a.get("receivedBytes", acked)))
+                            new_acked = max(acked, int(a.get("receivedBytes", acked)))
+                            if new_acked > acked:
+                                acked = new_acked
+                                last_progress_t = time.monotonic()
                     elif mt == MSG_FILE_DONE:
                         d = json.loads(pl.decode("utf-8"))
                         if d.get("transferId") == transfer_id:
@@ -332,12 +349,15 @@ class YueYaoSession:
         transfer_id: int,
         chunk_size: int = 131_072,
         window_chunks: int = 4,
+        resume_part: Path | None = None,
+        stop_after_bytes: int | None = None,
+        stall_timeout_s: float = 30.0,
     ) -> dict:
         req = {"transferId": transfer_id, "name": remote_name, "offset": 0, "chunkSize": chunk_size}
         send_frame(self.sock, MSG_FILE_GET, json.dumps(req).encode("utf-8"))
 
         offer = None
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + min(20.0, stall_timeout_s)
         while offer is None and time.monotonic() < deadline:
             self.maybe_send_ping(1.0)
             ev = self.poll_one(0.05)
@@ -352,48 +372,110 @@ class YueYaoSession:
             raise TimeoutError("Timed out waiting for file-offer")
 
         total_size = int(offer["size"])
-        expected_sha = str(offer["sha256"]).lower()
+        expected_sha = str(offer.get("sha256", "")).lower()
+        if total_size < 0 or len(expected_sha) != 64 or any(c not in "0123456789abcdef" for c in expected_sha):
+            reject = {"transferId": transfer_id, "ok": False, "offset": 0, "resumed": False, "detail": "invalid-offer"}
+            send_frame(self.sock, MSG_FILE_ACCEPT, json.dumps(reject).encode("utf-8"))
+            raise RuntimeError(f"Invalid download offer: size={total_size}")
+
+        target_write_path = resume_part if resume_part is not None else local_out
+        resume_offset = 0
+        hasher = hashlib.sha256()
+        already_complete_sha = None
+        if resume_part is not None and resume_part.is_file() and total_size > 0:
+            existing = resume_part.stat().st_size
+            if 0 < existing < total_size:
+                with resume_part.open("rb") as pf:
+                    rem = existing
+                    while rem > 0:
+                        b = pf.read(min(65536, rem))
+                        if not b:
+                            break
+                        hasher.update(b)
+                        rem -= len(b)
+                resume_offset = existing - rem
+            elif existing == total_size:
+                candidate_sha = sha256_file(resume_part).lower()
+                if candidate_sha == expected_sha:
+                    resume_offset = total_size
+                    already_complete_sha = candidate_sha
+                else:
+                    resume_part.unlink(missing_ok=True)
+            else:
+                resume_part.unlink(missing_ok=True)
+
+        resumed = resume_offset > 0
         accept = {
             "transferId": transfer_id,
             "ok": True,
-            "offset": 0,
-            "resumed": False,
-            "windowChunks": window_chunks,
+            "offset": resume_offset,
+            "resumed": resumed,
+            "windowChunks": max(1, min(8, window_chunks)),
         }
         send_frame(self.sock, MSG_FILE_ACCEPT, json.dumps(accept).encode("utf-8"))
 
         t0 = time.monotonic()
-        received = 0
-        hasher = hashlib.sha256()
-        with local_out.open("wb") as f:
-            while received < total_size:
-                self.maybe_send_ping(1.0)
-                ev = self.poll_one(0.1)
-                if not ev:
-                    continue
-                mt, pl = ev
-                if mt == MSG_FILE_CHUNK and len(pl) >= 12:
-                    tid, off = struct.unpack(">IQ", pl[:12])
-                    if tid != transfer_id:
-                        continue
-                    if off != received:
-                        raise RuntimeError(f"Download offset mismatch: expected={received}, got={off}")
-                    body = pl[12:]
-                    f.write(body)
-                    hasher.update(body)
-                    received += len(body)
-                    ack = {
-                        "transferId": transfer_id,
-                        "receivedBytes": received,
-                        "nextOffset": received,
-                        "creditChunks": 1,
-                    }
-                    send_frame(self.sock, MSG_FILE_ACK, json.dumps(ack).encode("utf-8"))
-                elif mt == MSG_FILE_CANCEL:
-                    raise RuntimeError(f"Download cancelled mid-stream: {pl.decode('utf-8', 'replace')}")
+        last_progress_t = t0
+        received = resume_offset
+        if already_complete_sha is None:
+            mode = "r+b" if resumed else "wb"
+            try:
+                with target_write_path.open(mode) as f:
+                    if resumed:
+                        f.seek(resume_offset)
+                    while received < total_size:
+                        if stop_after_bytes is not None and received >= stop_after_bytes:
+                            return {
+                                "partial": True,
+                                "received": received,
+                                "resumed": resumed,
+                                "start_offset": resume_offset,
+                            }
+                        if time.monotonic() - last_progress_t > stall_timeout_s:
+                            raise TimeoutError(f"Download stalled for >{stall_timeout_s:.1f}s (received={received}/{total_size})")
+                        self.maybe_send_ping(1.0)
+                        ev = self.poll_one(0.1)
+                        if not ev:
+                            continue
+                        mt, pl = ev
+                        if mt == MSG_FILE_CHUNK and len(pl) >= 12:
+                            tid, off = struct.unpack(">IQ", pl[:12])
+                            if tid != transfer_id:
+                                continue
+                            body = pl[12:]
+                            if len(body) == 0 and total_size > 0:
+                                send_frame(self.sock, MSG_FILE_CANCEL, json.dumps({"transferId": transfer_id, "reason": "invalid-chunk"}).encode("utf-8"))
+                                raise RuntimeError("Download received empty chunk for non-empty file")
+                            if off != received or received + len(body) > total_size:
+                                send_frame(self.sock, MSG_FILE_CANCEL, json.dumps({"transferId": transfer_id, "reason": "offset-mismatch"}).encode("utf-8"))
+                                raise RuntimeError(f"Download offset mismatch: expected={received}, got={off}, len={len(body)}")
+                            f.write(body)
+                            hasher.update(body)
+                            received += len(body)
+                            last_progress_t = time.monotonic()
+                            ack = {
+                                "transferId": transfer_id,
+                                "receivedBytes": received,
+                                "nextOffset": received,
+                                "creditChunks": 1,
+                            }
+                            send_frame(self.sock, MSG_FILE_ACK, json.dumps(ack).encode("utf-8"))
+                        elif mt == MSG_FILE_CANCEL:
+                            raise RuntimeError(f"Download cancelled mid-stream: {pl.decode('utf-8', 'replace')}")
+            except BaseException:
+                if resume_part is None:
+                    local_out.unlink(missing_ok=True)
+                raise
 
-        actual_sha = hasher.hexdigest().lower()
+        actual_sha = already_complete_sha if already_complete_sha is not None else hasher.hexdigest().lower()
         ok = actual_sha == expected_sha
+        if resume_part is not None:
+            if ok:
+                os.replace(resume_part, local_out)
+            else:
+                resume_part.unlink(missing_ok=True)
+        elif not ok:
+            local_out.unlink(missing_ok=True)
         done = {
             "transferId": transfer_id,
             "ok": ok,
@@ -403,11 +485,15 @@ class YueYaoSession:
         }
         send_frame(self.sock, MSG_FILE_DONE, json.dumps(done).encode("utf-8"))
         elapsed = max(0.001, time.monotonic() - t0)
+        transferred = max(0, total_size - resume_offset)
         return {
             "ok": ok,
             "size": total_size,
+            "transferred": transferred,
+            "start_offset": resume_offset,
+            "resumed": resumed,
             "seconds": elapsed,
-            "mb_per_s": (total_size / (1024.0 * 1024.0)) / elapsed,
+            "mb_per_s": (transferred / (1024.0 * 1024.0)) / elapsed,
             "expected_sha256": expected_sha,
             "actual_sha256": actual_sha,
             "sha256_match": ok,
