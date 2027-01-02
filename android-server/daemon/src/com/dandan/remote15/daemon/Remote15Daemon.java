@@ -47,7 +47,7 @@ import javax.crypto.spec.SecretKeySpec;
  *   for userspace-proxied Tailscale sessions.
  */
 public final class Remote15Daemon {
-    public static final String VERSION = "1.1.0";
+    public static final String VERSION = "1.1.2";
     private static final int DEFAULT_SHORT_SIDE = 720;
     private static final int DEFAULT_FPS = 60;
     private static final int DEFAULT_BITRATE_BPS = 6_000_000;

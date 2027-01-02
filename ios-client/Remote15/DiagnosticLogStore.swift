@@ -131,7 +131,7 @@ final class DiagnosticLogStore: ObservableObject {
     }
 
     func exportPlainText(
-        appVersion: String = "1.1.0",
+        appVersion: String = "1.1.2",
         liveWifi: LocalIPv4Interface? = nil,
         lastDialedHost: String? = nil,
         lastDaemonLanIps: [String]? = nil,
@@ -269,7 +269,7 @@ final class DiagnosticLogStore {
     }
 
     func exportPlainText(
-        appVersion: String = "1.1.0",
+        appVersion: String = "1.1.2",
         liveWifi: LocalIPv4Interface? = nil,
         lastDialedHost: String? = nil,
         lastDaemonLanIps: [String]? = nil,

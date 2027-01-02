@@ -8,7 +8,7 @@ TOKEN_DIR="/data/adb/remote15"
 BFU_TOKEN_FILE="$TOKEN_DIR/token"
 LEGACY_TOKEN_FILE="/data/local/tmp/remote15-token"
 
-ui_print "- Installing 月遥 YueYao Server v1.1.0 (BFU lock-screen + file transfer)"
+ui_print "- Installing 月遥 YueYao Server v1.1.2 (BFU lock-screen + file transfer)"
 
 mkdir -p "$TOKEN_DIR" 2>/dev/null
 chown 0:0 "$TOKEN_DIR" 2>/dev/null
