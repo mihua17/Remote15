@@ -131,6 +131,8 @@ def extract_ipa_metadata(ipa_path: Path) -> dict[str, Any]:
         # Choose shallowest app bundle Info.plist
         plist_entries.sort(key=lambda s: (s.count("/"), s))
         plist = plistlib.loads(zf.read(plist_entries[0]))
+        if not isinstance(plist, dict):
+            raise ValueError(f"Expected dict Info.plist inside {plist_entries[0]}")
 
     bundle_id = str(plist.get("CFBundleIdentifier") or DEFAULT_BUNDLE_ID).strip()
     version = str(plist.get("CFBundleShortVersionString") or "").strip()
@@ -387,8 +389,8 @@ def validate_repo_consistency(data: dict[str, Any], repo_root: Path) -> list[str
     latest = app["versions"][0]
 
     # 1. Local icon file check when iconURL references repo docs/icon.png
-    icon_url = str(data.get("iconURL", ""))
-    if icon_url.endswith("/docs/icon.png"):
+    icon_urls = [str(data.get("iconURL", "")), str(app.get("iconURL", ""))]
+    if any(u.endswith("/docs/icon.png") for u in icon_urls):
         icon_file = repo_root / "docs" / "icon.png"
         if not icon_file.is_file() or icon_file.stat().st_size <= 0:
             raise ValueError(f"iconURL references docs/icon.png, but file is missing/empty: {icon_file}")
@@ -424,14 +426,18 @@ def validate_repo_consistency(data: dict[str, Any], repo_root: Path) -> list[str
         if priv:
             notes.append(f"appPermissions.privacy keys verified against project.yml ({len(priv)})")
 
-    # 3. CHANGELOG.md formal release section check
+    # 3. CHANGELOG.md formal release section check for all listed versions
     changelog = repo_root / "CHANGELOG.md"
     if changelog.is_file():
         cl_text = changelog.read_text(encoding="utf-8")
-        heading = f"## [{latest['version']}]"
-        if heading not in cl_text:
-            raise ValueError(f"Latest altstore version {latest['version']!r} not found in CHANGELOG.md ({heading})")
-        notes.append(f"CHANGELOG.md contains formal release section {heading}")
+        checked_versions: list[str] = []
+        for ver_entry in app["versions"]:
+            ver_str = ver_entry["version"]
+            heading = f"## [{ver_str}]"
+            if heading not in cl_text:
+                raise ValueError(f"AltStore version {ver_str!r} not found in CHANGELOG.md ({heading})")
+            checked_versions.append(ver_str)
+        notes.append(f"CHANGELOG.md contains formal release sections for {', '.join(checked_versions)}")
 
     return notes
 
@@ -540,6 +546,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     out_path = args.out or args.source
+    updating = bool(args.ipa or args.version or args.size)
     original_text = ""
     if args.source.is_file():
         try:
@@ -549,12 +556,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: failed to read/parse {args.source}: {exc}", file=sys.stderr)
             return 2
     else:
-        if args.validate and not (args.ipa or args.version or args.size):
+        if not updating:
             print(f"ERROR: source file not found: {args.source}", file=sys.stderr)
             return 2
         data = default_source_skeleton(repo=args.repo)
-
-    updating = bool(args.ipa or args.version or args.size)
     try:
         if updating:
             meta: dict[str, Any] = {}

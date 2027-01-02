@@ -224,6 +224,26 @@ public final class FileTransferHelper {
     }
 
     /**
+     * Verifies a staging `.part` path is not a symlink and resolves canonically inside baseDir.
+     */
+    public static boolean isSafeStagingPartFile(File baseDir, File partFile) throws IOException {
+        if (baseDir == null || partFile == null) {
+            return false;
+        }
+        Path partPath = partFile.toPath();
+        if (Files.isSymbolicLink(partPath)) {
+            return false;
+        }
+        if (partFile.exists() && !partFile.isFile()) {
+            return false;
+        }
+        String baseCanon = baseDir.getCanonicalPath();
+        String partCanon = partFile.getCanonicalPath();
+        String expectedPrefix = baseCanon.endsWith(File.separator) ? baseCanon : (baseCanon + File.separator);
+        return partCanon.startsWith(expectedPrefix);
+    }
+
+    /**
      * Lazily removes abandoned `.yueyao-*.part` staging files older than maxAgeMs.
      * Never deletes normal user files or the optional keepFile.
      */

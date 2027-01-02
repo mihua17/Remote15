@@ -264,6 +264,32 @@ class TestSyncAltStoreOperations(unittest.TestCase):
         self.assertEqual(size, 2015466)
         self.assertEqual(calls, [("HEAD", None), ("GET", "bytes=0-0")])
 
+    def test_missing_source_without_update_returns_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="yueyao-missing-") as td:
+            missing = Path(td) / "does_not_exist.json"
+            err_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_buf):
+                rc = sync_altstore.main(["--source", str(missing), "--check-repo"])
+            self.assertEqual(rc, 2)
+            self.assertIn("source file not found", err_buf.getvalue())
+
+    def test_repo_consistency_rejects_unreleased_version_missing_from_changelog(self) -> None:
+        bad = json.loads((REPO_ROOT / "altstore.json").read_text(encoding="utf-8"))
+        bad["apps"][0]["versions"].insert(
+            0,
+            {
+                "version": "1.1.1",
+                "buildVersion": "8",
+                "date": "2027-01-02T12:00:00Z",
+                "localizedDescription": "Unpublished test build",
+                "downloadURL": "https://github.com/mihua17/YueYao/releases/download/v1.1.1/YueYao.ipa",
+                "size": 2015466,
+                "minOSVersion": "16.0",
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "CHANGELOG.md"):
+            sync_altstore.validate_repo_consistency(bad, REPO_ROOT)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

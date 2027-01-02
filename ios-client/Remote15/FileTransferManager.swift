@@ -42,6 +42,8 @@ final class FileTransferManager: ObservableObject {
     static let defaultChunkSize: Int = FileTransferRules.defaultChunkSize
     static let defaultWindowChunks: Int = FileTransferRules.defaultWindowChunks
     private static let progressPublishMinInterval: TimeInterval = 0.08
+    private static let transferStallTimeoutSeconds: TimeInterval = 30.0
+    private static let listTimeoutSeconds: TimeInterval = 10.0
 
     @Published private(set) var remoteDirectory: String = "/sdcard/Download/YueYao"
     @Published private(set) var remoteFiles: [RemoteProtocol.RemoteFileEntry] = []
@@ -62,6 +64,9 @@ final class FileTransferManager: ObservableObject {
     private var cancelledUploadHashes = Set<UInt32>()
     private var activeHashingTransferId: UInt32?
     private var nextTransferId: UInt32 = 1
+    private var stallTimer: DispatchSourceTimer?
+    private var listTimeoutWorkItem: DispatchWorkItem?
+    private var lastTransferActivityDate = Date()
 
     private final class UploadJob {
         let transferId: UInt32
@@ -144,14 +149,45 @@ final class FileTransferManager: ObservableObject {
     private var currentUpload: UploadJob?
     private var currentDownload: DownloadJob?
 
+    deinit {
+        stallTimer?.cancel()
+        listTimeoutWorkItem?.cancel()
+    }
+
     func refreshRemoteList() {
         ioQueue.async { [weak self] in
             guard let self = self else { return }
+            self.listTimeoutWorkItem?.cancel()
+            let timeoutItem = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.listTimeoutWorkItem = nil
+                self.publish {
+                    if self.isLoadingList {
+                        self.isLoadingList = false
+                        self.listError = "获取文件列表超时，请确认手机端守护进程已升级至 v1.1.0+"
+                    }
+                }
+            }
+            self.listTimeoutWorkItem = timeoutItem
+            self.ioQueue.asyncAfter(deadline: .now() + Self.listTimeoutSeconds, execute: timeoutItem)
+
             self.publish {
                 self.isLoadingList = true
                 self.listError = nil
             }
-            self.transmit(RemoteProtocol.encodeFileListReq())
+            self.transmit(RemoteProtocol.encodeFileListReq()) { [weak self] ok in
+                if !ok {
+                    self?.ioQueue.async { [weak self] in
+                        guard let self = self else { return }
+                        self.listTimeoutWorkItem?.cancel()
+                        self.listTimeoutWorkItem = nil
+                        self.publish {
+                            self.isLoadingList = false
+                            self.listError = "发送文件列表请求失败，请确认连接正常"
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -245,6 +281,7 @@ final class FileTransferManager: ObservableObject {
                 )
                 job.fileHandle = handle
                 self.currentUpload = job
+                self.startStallWatchdogLocked()
 
                 let offer = RemoteProtocol.FileOfferPayload(
                     transferId: tid,
@@ -287,6 +324,7 @@ final class FileTransferManager: ObservableObject {
             let job = DownloadJob(transferId: tid, requestedName: entry.name)
             job.totalSize = max(0, entry.size)
             self.currentDownload = job
+            self.startStallWatchdogLocked()
 
             self.publish {
                 self.errorMessage = nil
@@ -318,6 +356,7 @@ final class FileTransferManager: ObservableObject {
                         dl.cancelled = true
                         dl.closeHandle()
                         self.currentDownload = nil
+                        self.stopStallWatchdogLocked()
                         self.publish {
                             self.activeTransfer = nil
                             self.errorMessage = "发送下载请求失败，请确认连接正常"
@@ -342,6 +381,7 @@ final class FileTransferManager: ObservableObject {
 
         ioQueue.async { [weak self] in
             guard let self = self else { return }
+            self.stopStallWatchdogLocked()
             if let up = self.currentUpload {
                 up.cancelled = true
                 up.cleanup()
@@ -383,6 +423,9 @@ final class FileTransferManager: ObservableObject {
 
         ioQueue.async { [weak self] in
             guard let self = self else { return }
+            self.stopStallWatchdogLocked()
+            self.listTimeoutWorkItem?.cancel()
+            self.listTimeoutWorkItem = nil
             var interrupted = interruptedHashing
             if let up = self.currentUpload {
                 up.cancelled = true
@@ -412,6 +455,8 @@ final class FileTransferManager: ObservableObject {
     func handleListResponse(_ payload: Data) {
         ioQueue.async { [weak self] in
             guard let self = self else { return }
+            self.listTimeoutWorkItem?.cancel()
+            self.listTimeoutWorkItem = nil
             guard let resp = try? JSONDecoder().decode(RemoteProtocol.FileListResponse.self, from: payload) else {
                 self.publish {
                     self.isLoadingList = false
@@ -454,6 +499,7 @@ final class FileTransferManager: ObservableObject {
                 dl.cancelled = true
                 dl.closeHandle()
                 self.currentDownload = nil
+                self.stopStallWatchdogLocked()
                 let reject = RemoteProtocol.FileAcceptPayload(
                     transferId: dl.transferId,
                     ok: false,
@@ -475,11 +521,27 @@ final class FileTransferManager: ObservableObject {
                 return
             }
 
+            self.touchTransferActivityLocked()
             dl.offerHandled = true
             dl.fileName = safeName
             dl.totalSize = offer.size
             dl.expectedSha256 = offer.sha256.lowercased()
             dl.chunkSize = FileTransferRules.clampChunkSize(offer.chunkSize)
+
+            let tid = dl.transferId
+            self.cancelLock.lock()
+            self.cancelledUploadHashes.remove(tid)
+            self.activeHashingTransferId = tid
+            self.cancelLock.unlock()
+
+            defer {
+                self.cancelLock.lock()
+                if self.activeHashingTransferId == tid {
+                    self.activeHashingTransferId = nil
+                }
+                self.cancelledUploadHashes.remove(tid)
+                self.cancelLock.unlock()
+            }
 
             do {
                 let stageDir = Self.stagingDirectory()
@@ -494,11 +556,43 @@ final class FileTransferManager: ObservableObject {
                 if offer.size > 0, FileManager.default.fileExists(atPath: partURL.path) {
                     let existing = ((try? FileManager.default.attributesOfItem(atPath: partURL.path)[.size]) as? NSNumber)?.int64Value ?? 0
                     if existing > 0 && existing < offer.size {
-                        try Self.feedFileIntoHasher(url: partURL, hasher: &hasher, maxBytes: existing)
+                        let completed = try Self.feedFileIntoHasher(
+                            url: partURL,
+                            hasher: &hasher,
+                            maxBytes: existing,
+                            isCancelled: { [weak self] in self?.isHashingCancelled(tid) ?? true }
+                        )
+                        if !completed || self.isHashingCancelled(tid) {
+                            dl.cancelled = true
+                            dl.closeHandle()
+                            if self.currentDownload?.transferId == tid {
+                                self.currentDownload = nil
+                            }
+                            self.stopStallWatchdogLocked()
+                            self.transmit(RemoteProtocol.encodeFileCancel(transferId: tid, reason: "user-cancelled"))
+                            self.publish { self.activeTransfer = nil }
+                            return
+                        }
                         resumeOffset = existing
                     } else if existing == offer.size {
                         var verifyHasher = SHA256()
-                        try Self.feedFileIntoHasher(url: partURL, hasher: &verifyHasher, maxBytes: offer.size)
+                        let completed = try Self.feedFileIntoHasher(
+                            url: partURL,
+                            hasher: &verifyHasher,
+                            maxBytes: offer.size,
+                            isCancelled: { [weak self] in self?.isHashingCancelled(tid) ?? true }
+                        )
+                        if !completed || self.isHashingCancelled(tid) {
+                            dl.cancelled = true
+                            dl.closeHandle()
+                            if self.currentDownload?.transferId == tid {
+                                self.currentDownload = nil
+                            }
+                            self.stopStallWatchdogLocked()
+                            self.transmit(RemoteProtocol.encodeFileCancel(transferId: tid, reason: "user-cancelled"))
+                            self.publish { self.activeTransfer = nil }
+                            return
+                        }
                         let existingSha = verifyHasher.finalize().map { String(format: "%02x", $0) }.joined()
                         if existingSha == dl.expectedSha256 {
                             // Full `.part` already on disk and verified -> accept at end and finalize immediately
@@ -527,6 +621,8 @@ final class FileTransferManager: ObservableObject {
                 } else if FileManager.default.fileExists(atPath: partURL.path) {
                     try? FileManager.default.removeItem(at: partURL)
                 }
+
+                self.touchTransferActivityLocked()
 
                 if !FileManager.default.fileExists(atPath: partURL.path) {
                     FileManager.default.createFile(atPath: partURL.path, contents: nil)
@@ -573,6 +669,7 @@ final class FileTransferManager: ObservableObject {
             } catch {
                 dl.closeHandle()
                 self.currentDownload = nil
+                self.stopStallWatchdogLocked()
                 let reject = RemoteProtocol.FileAcceptPayload(
                     transferId: dl.transferId,
                     ok: false,
@@ -605,6 +702,7 @@ final class FileTransferManager: ObservableObject {
             guard accept.ok else {
                 up.cleanup()
                 self.currentUpload = nil
+                self.stopStallWatchdogLocked()
                 self.publish {
                     self.activeTransfer = nil
                     self.errorMessage = "手机端拒绝接收：\(Self.localizedDetail(accept.detail))"
@@ -616,6 +714,7 @@ final class FileTransferManager: ObservableObject {
                 up.cancelled = true
                 up.cleanup()
                 self.currentUpload = nil
+                self.stopStallWatchdogLocked()
                 self.transmit(RemoteProtocol.encodeFileCancel(transferId: up.transferId, reason: "invalid-offset"))
                 self.publish {
                     self.activeTransfer = nil
@@ -623,6 +722,8 @@ final class FileTransferManager: ObservableObject {
                 }
                 return
             }
+
+            self.touchTransferActivityLocked()
 
             let offset = accept.offset
             let windowChunks = FileTransferRules.clampWindowChunks(accept.windowChunks)
@@ -642,6 +743,7 @@ final class FileTransferManager: ObservableObject {
             } catch {
                 up.cleanup()
                 self.currentUpload = nil
+                self.stopStallWatchdogLocked()
                 self.transmit(RemoteProtocol.encodeFileCancel(transferId: up.transferId, reason: "seek-failed"))
                 self.publish {
                     self.activeTransfer = nil
@@ -684,6 +786,7 @@ final class FileTransferManager: ObservableObject {
                 dl.closeHandle()
                 if let p = dl.partURL { try? FileManager.default.removeItem(at: p) }
                 self.currentDownload = nil
+                self.stopStallWatchdogLocked()
                 self.transmit(RemoteProtocol.encodeFileCancel(transferId: dl.transferId, reason: "invalid-chunk"))
                 self.publish {
                     self.activeTransfer = nil
@@ -698,6 +801,7 @@ final class FileTransferManager: ObservableObject {
                 dl.closeHandle()
                 if let p = dl.partURL { try? FileManager.default.removeItem(at: p) }
                 self.currentDownload = nil
+                self.stopStallWatchdogLocked()
                 self.transmit(RemoteProtocol.encodeFileCancel(transferId: dl.transferId, reason: "offset-mismatch"))
                 self.publish {
                     self.activeTransfer = nil
@@ -712,6 +816,7 @@ final class FileTransferManager: ObservableObject {
                     dl.hasher.update(data: chunk.data)
                     dl.receivedBytes += Int64(chunk.data.count)
                 }
+                self.touchTransferActivityLocked()
                 let ack = RemoteProtocol.FileAckPayload(
                     transferId: dl.transferId,
                     receivedBytes: dl.receivedBytes,
@@ -751,6 +856,7 @@ final class FileTransferManager: ObservableObject {
                 dl.closeHandle()
                 if let p = dl.partURL { try? FileManager.default.removeItem(at: p) }
                 self.currentDownload = nil
+                self.stopStallWatchdogLocked()
                 self.transmit(RemoteProtocol.encodeFileCancel(transferId: dl.transferId, reason: "disk-write-error"))
                 self.publish {
                     self.activeTransfer = nil
@@ -772,6 +878,7 @@ final class FileTransferManager: ObservableObject {
             let clampedAck = min(ack.receivedBytes, up.totalSize)
             if clampedAck > up.ackedBytes {
                 up.ackedBytes = clampedAck
+                self.touchTransferActivityLocked()
             }
             let now = Date()
             let reachedEnd = up.ackedBytes >= up.totalSize
@@ -810,6 +917,7 @@ final class FileTransferManager: ObservableObject {
             }
             up.cleanup()
             self.currentUpload = nil
+            self.stopStallWatchdogLocked()
 
             let elapsed = max(0.05, Date().timeIntervalSince(up.transferStartDate))
             let speed = FileTransferRules.computeSpeedMBps(
@@ -856,6 +964,7 @@ final class FileTransferManager: ObservableObject {
                 up.cancelled = true
                 up.cleanup()
                 self.currentUpload = nil
+                self.stopStallWatchdogLocked()
                 self.publish {
                     self.activeTransfer = nil
                     self.errorMessage = "手机端取消了上传：\(reason)"
@@ -866,6 +975,7 @@ final class FileTransferManager: ObservableObject {
                 dl.closeHandle()
                 if let p = dl.partURL { try? FileManager.default.removeItem(at: p) }
                 self.currentDownload = nil
+                self.stopStallWatchdogLocked()
                 self.publish {
                     self.activeTransfer = nil
                     self.errorMessage = "手机端取消了下载：\(reason)"
@@ -884,6 +994,7 @@ final class FileTransferManager: ObservableObject {
             cur.cancelled = true
             cur.cleanup()
             self.currentUpload = nil
+            self.stopStallWatchdogLocked()
             self.publish {
                 self.activeTransfer = nil
                 self.errorMessage = "发送数据失败，连接已中断（重连后重选同文件支持断点续传）"
@@ -931,6 +1042,7 @@ final class FileTransferManager: ObservableObject {
                         cur.cancelled = true
                         cur.cleanup()
                         self.currentUpload = nil
+                        self.stopStallWatchdogLocked()
                         self.publish {
                             self.activeTransfer = nil
                             self.errorMessage = "发送分片失败，传输已中止（重连后重选同文件支持断点续传）"
@@ -941,6 +1053,7 @@ final class FileTransferManager: ObservableObject {
         } catch {
             up.cleanup()
             currentUpload = nil
+            stopStallWatchdogLocked()
             transmit(RemoteProtocol.encodeFileCancel(transferId: up.transferId, reason: "read-error"))
             publish {
                 self.activeTransfer = nil
@@ -952,6 +1065,7 @@ final class FileTransferManager: ObservableObject {
     private func finalizeDownload(_ dl: DownloadJob, precomputedSha256: String?) {
         dl.closeHandle()
         currentDownload = nil
+        stopStallWatchdogLocked()
 
         let actualSha = precomputedSha256 ?? dl.hasher.finalize().map { String(format: "%02x", $0) }.joined()
         guard actualSha == dl.expectedSha256 else {
@@ -1000,7 +1114,7 @@ final class FileTransferManager: ObservableObject {
                 elapsedSeconds: elapsed
             )
             let record = CompletedDownload(
-                fileName: dl.fileName,
+                fileName: finalURL.lastPathComponent,
                 localURL: finalURL,
                 size: dl.totalSize,
                 sha256: actualSha,
@@ -1038,6 +1152,61 @@ final class FileTransferManager: ObservableObject {
     }
 
     // MARK: - Helpers
+
+    private func touchTransferActivityLocked() {
+        lastTransferActivityDate = Date()
+    }
+
+    private func startStallWatchdogLocked() {
+        stopStallWatchdogLocked()
+        lastTransferActivityDate = Date()
+        let timer = DispatchSource.makeTimerSource(queue: ioQueue)
+        timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
+        timer.setEventHandler { [weak self] in
+            self?.checkTransferStallLocked()
+        }
+        stallTimer = timer
+        timer.resume()
+    }
+
+    private func stopStallWatchdogLocked() {
+        stallTimer?.cancel()
+        stallTimer = nil
+    }
+
+    private func checkTransferStallLocked() {
+        guard currentUpload != nil || currentDownload != nil else {
+            stopStallWatchdogLocked()
+            return
+        }
+        let idle = Date().timeIntervalSince(lastTransferActivityDate)
+        guard idle >= Self.transferStallTimeoutSeconds else { return }
+
+        stopStallWatchdogLocked()
+        if let up = currentUpload {
+            up.cancelled = true
+            up.cleanup()
+            currentUpload = nil
+            transmit(RemoteProtocol.encodeFileCancel(transferId: up.transferId, reason: "ack-timeout"))
+            DiagnosticLogStore.shared.log(.error, "File upload stalled >\(Int(Self.transferStallTimeoutSeconds))s: id=\(up.transferId)")
+            publish {
+                self.activeTransfer = nil
+                self.errorMessage = Self.localizedDetail("ack-timeout")
+            }
+        }
+        if let dl = currentDownload {
+            dl.cancelled = true
+            dl.closeHandle()
+            // Preserve dl.partURL on stall timeout so user can resume on retry
+            currentDownload = nil
+            transmit(RemoteProtocol.encodeFileCancel(transferId: dl.transferId, reason: "ack-timeout"))
+            DiagnosticLogStore.shared.log(.error, "File download stalled >\(Int(Self.transferStallTimeoutSeconds))s: id=\(dl.transferId)")
+            publish {
+                self.activeTransfer = nil
+                self.errorMessage = Self.localizedDetail("ack-timeout")
+            }
+        }
+    }
 
     private func isHashingCancelled(_ transferId: UInt32) -> Bool {
         cancelLock.lock()

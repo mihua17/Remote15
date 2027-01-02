@@ -23,11 +23,22 @@ import file_transfer_client as ftc  # noqa: E402
 class _MockDaemonServer:
     """Minimal protocol v1 mock server on 127.0.0.1 for testing file_transfer_client.py."""
 
-    def __init__(self, token: bytes, storage_dir: Path, *, locked: bool = False, stall_upload: bool = False):
+    def __init__(
+        self,
+        token: bytes,
+        storage_dir: Path,
+        *,
+        locked: bool = False,
+        stall_upload: bool = False,
+        corrupt_download: bool = False,
+        cancel_upload_on_offer: bool = False,
+    ):
         self.token = token
         self.storage_dir = storage_dir
         self.locked = locked
         self.stall_upload = stall_upload
+        self.corrupt_download = corrupt_download
+        self.cancel_upload_on_offer = cancel_upload_on_offer
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -104,6 +115,13 @@ class _MockDaemonServer:
                 elif mt == ftc.MSG_FILE_OFFER:
                     obj = json.loads(pl.decode("utf-8"))
                     tid = int(obj["transferId"])
+                    if self.cancel_upload_on_offer:
+                        ftc.send_frame(
+                            conn,
+                            ftc.MSG_FILE_CANCEL,
+                            json.dumps({"transferId": tid, "reason": "server-rejected"}).encode(),
+                        )
+                        continue
                     if self.locked:
                         ftc.send_frame(
                             conn,
@@ -179,6 +197,8 @@ class _MockDaemonServer:
                                 chunk = f.read(cs)
                                 if not chunk:
                                     break
+                                if self.corrupt_download:
+                                    chunk = bytes([chunk[0] ^ 0xFF]) + chunk[1:]
                                 ftc.send_frame(conn, ftc.MSG_FILE_CHUNK, struct.pack(">IQ", active_download["tid"], off) + chunk)
                                 off += len(chunk)
         finally:
@@ -273,6 +293,68 @@ class TestFileTransferClient(unittest.TestCase):
                 with ftc.YueYaoSession("127.0.0.1", srv.port, token) as sess:
                     with self.assertRaises(TimeoutError):
                         sess.upload_file(src_file, "stall.bin", transfer_id=20, stall_timeout_s=0.4)
+            finally:
+                srv.close()
+
+    def test_download_sha256_mismatch_removes_corrupt_output(self) -> None:
+        token = b"unit-test-ephemeral-token"
+        with tempfile.TemporaryDirectory(prefix="yueyao-ftc-corrupt-") as td:
+            td_path = Path(td)
+            srv_dir = td_path / "android"
+            srv_dir.mkdir()
+            (srv_dir / "bad.bin").write_bytes(b"A" * 32768)
+            out_file = td_path / "bad_out.bin"
+
+            srv = _MockDaemonServer(token, srv_dir, corrupt_download=True)
+            try:
+                with ftc.YueYaoSession("127.0.0.1", srv.port, token) as sess:
+                    res = sess.download_file("bad.bin", out_file, transfer_id=30, chunk_size=16384)
+                    self.assertFalse(res["ok"])
+                    self.assertFalse(res["sha256_match"])
+                    self.assertFalse(out_file.exists(), "corrupt download output must be deleted on SHA-256 mismatch")
+            finally:
+                srv.close()
+
+    def test_download_already_complete_part_finalizes_without_resend(self) -> None:
+        token = b"unit-test-ephemeral-token"
+        with tempfile.TemporaryDirectory(prefix="yueyao-ftc-fullpart-") as td:
+            td_path = Path(td)
+            srv_dir = td_path / "android"
+            srv_dir.mkdir()
+            payload = os.urandom(32768)
+            (srv_dir / "done.bin").write_bytes(payload)
+            part_file = td_path / "done.part"
+            part_file.write_bytes(payload)
+            out_file = td_path / "done_out.bin"
+
+            srv = _MockDaemonServer(token, srv_dir)
+            try:
+                with ftc.YueYaoSession("127.0.0.1", srv.port, token) as sess:
+                    res = sess.download_file("done.bin", out_file, transfer_id=31, chunk_size=16384, resume_part=part_file)
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(res["resumed"])
+                    self.assertEqual(res["start_offset"], len(payload))
+                    self.assertEqual(res["transferred"], 0)
+                    self.assertTrue(out_file.is_file())
+                    self.assertEqual(out_file.read_bytes(), payload)
+                    self.assertFalse(part_file.exists())
+            finally:
+                srv.close()
+
+    def test_upload_immediate_server_cancel_raises_without_waiting(self) -> None:
+        token = b"unit-test-ephemeral-token"
+        with tempfile.TemporaryDirectory(prefix="yueyao-ftc-cancel-") as td:
+            td_path = Path(td)
+            srv_dir = td_path / "android"
+            srv_dir.mkdir()
+            src_file = td_path / "c.bin"
+            src_file.write_bytes(b"hello")
+
+            srv = _MockDaemonServer(token, srv_dir, cancel_upload_on_offer=True)
+            try:
+                with ftc.YueYaoSession("127.0.0.1", srv.port, token) as sess:
+                    with self.assertRaisesRegex(RuntimeError, "server-rejected"):
+                        sess.upload_file(src_file, "c.bin", transfer_id=32, stall_timeout_s=5.0)
             finally:
                 srv.close()
 

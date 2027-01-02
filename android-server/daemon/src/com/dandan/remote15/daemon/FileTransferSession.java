@@ -7,6 +7,7 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -434,7 +435,7 @@ public final class FileTransferSession {
             });
             List<Object> files = new ArrayList<>();
             for (File f : children) {
-                if (!f.isFile()) continue;
+                if (Files.isSymbolicLink(f.toPath()) || !f.isFile()) continue;
                 String name = f.getName();
                 if (name.startsWith(".")) continue; // exclude hidden .yueyao-*.part staging files
                 Map<String, Object> item = new LinkedHashMap<>();
@@ -494,6 +495,10 @@ public final class FileTransferSession {
             cancelActiveUpload(-1L, "replaced-by-new-offer", false);
 
             File partFile = FileTransferHelper.stagingPartFile(dir, sha256, safeName);
+            if (!FileTransferHelper.isSafeStagingPartFile(dir, partFile)) {
+                sendFileAccept(transferId, false, 0L, false, "", "invalid-path");
+                return;
+            }
             FileTransferHelper.pruneStalePartFiles(dir, FileTransferHelper.DEFAULT_STALE_PART_MAX_AGE_MS, partFile);
 
             MessageDigest md = FileTransferHelper.newSha256();
@@ -594,6 +599,13 @@ public final class FileTransferSession {
             up = activeUpload;
         }
         if (up == null || up.cancelled || up.transferId != transferId) {
+            return;
+        }
+
+        if (keyguardLockedSupplier.getAsBoolean()) {
+            log("File upload aborted due to device lock (" + peer + ", id=" + transferId + ")");
+            sendFileDone(transferId, false, "", up.receivedBytes, "", "device-locked");
+            cancelActiveUpload(transferId, "device-locked", false);
             return;
         }
 
@@ -832,6 +844,11 @@ public final class FileTransferSession {
                 if (closed.get() || dl.cancelled) {
                     return;
                 }
+                if (keyguardLockedSupplier.getAsBoolean()) {
+                    log("File download aborted due to device lock (" + peer + ", id=" + dl.transferId + ")");
+                    abortOutboundDownload(dl, "device-locked");
+                    return;
+                }
 
                 int toRead = (int) Math.min((long) dl.chunkSize, dl.totalSize - offset);
                 int read = raf.read(buf, 0, toRead);
@@ -844,10 +861,21 @@ public final class FileTransferSession {
 
                 // Enqueue into SessionWriter P3 lowest-priority queue (yields to P0 control/pong, P1 audio, P2 video)
                 boolean enqueued = false;
+                long enqueueStallStart = System.currentTimeMillis();
                 while (!closed.get() && !dl.cancelled && !writer.isClosed()) {
+                    if (keyguardLockedSupplier.getAsBoolean()) {
+                        log("File download aborted due to device lock (" + peer + ", id=" + dl.transferId + ")");
+                        abortOutboundDownload(dl, "device-locked");
+                        return;
+                    }
                     if (writer.enqueueFileChunk(pkt, WRITER_ENQUEUE_TIMEOUT_MS)) {
                         enqueued = true;
                         break;
+                    }
+                    if (System.currentTimeMillis() - enqueueStallStart >= creditStallTimeoutMs) {
+                        log("WARN: file download writer queue stall timeout (" + peer + ", id=" + dl.transferId + ")");
+                        abortOutboundDownload(dl, "ack-timeout");
+                        return;
                     }
                 }
                 if (!enqueued) {

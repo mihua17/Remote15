@@ -606,6 +606,94 @@ public final class TestDaemonTransport {
                 }
             }
             expect(sawAckTimeout, "stalled download without ACKs emits file-cancel(ack-timeout)");
+
+            // 11. Mid-upload device lock aborts with device-locked and preserves .part for post-unlock resume
+            byte[] midLockData = new byte[16384 * 2];
+            for (int i = 0; i < midLockData.length; i++) {
+                midLockData[i] = (byte) ((i * 53 + 7) & 0xFF);
+            }
+            String midLockSha = sha256Hex(midLockData);
+            session.handleFileOffer(jsonBytes(
+                    "transferId", 54L,
+                    "name", "midlock_up.bin",
+                    "size", midLockData.length,
+                    "sha256", midLockSha,
+                    "chunkSize", 16384,
+                    "overwrite", false
+            ));
+            FrameChannelReader.ReadResult mlAccept = reader.readFrame(2000);
+            expect(mlAccept.frame != null && mlAccept.frame.type == Protocol.MSG_FILE_ACCEPT
+                    && FileTransferJson.optBoolean(parseJson(mlAccept.frame.payload), "ok", false),
+                    "mid-lock upload accepted while unlocked");
+            session.handleFileChunk(chunkPayload(54L, 0L, midLockData, 0, 16384));
+            FrameChannelReader.ReadResult mlAck = reader.readFrame(2000);
+            expect(mlAck.frame != null && mlAck.frame.type == Protocol.MSG_FILE_ACK,
+                    "mid-lock upload first chunk acked before lock");
+
+            // Device locks before second chunk arrives
+            locked.set(true);
+            session.handleFileChunk(chunkPayload(54L, 16384L, midLockData, 16384, midLockData.length - 16384));
+            FrameChannelReader.ReadResult mlDone = reader.readFrame(2000);
+            Map<String, Object> mlDoneMap = parseJson(mlDone.frame.payload);
+            expect(mlDone.frame.type == Protocol.MSG_FILE_DONE
+                    && !FileTransferJson.optBoolean(mlDoneMap, "ok", true)
+                    && "device-locked".equals(FileTransferJson.optString(mlDoneMap, "detail", "")),
+                    "mid-upload device lock aborts chunk with FILE_DONE(detail=device-locked)");
+            File midLockPart = FileTransferHelper.stagingPartFile(tmpDir, midLockSha, "midlock_up.bin");
+            expect(midLockPart.isFile() && midLockPart.length() == 16384L,
+                    "mid-upload device lock preserves .part for post-unlock resume");
+            expect(FileTransferHelper.isSafeStagingPartFile(tmpDir, midLockPart),
+                    "isSafeStagingPartFile accepts valid staging .part inside transferDir");
+            File outsidePart = new File(tmpDir.getParentFile(), ".yueyao-000000000000-escape.part");
+            expect(!FileTransferHelper.isSafeStagingPartFile(tmpDir, outsidePart),
+                    "isSafeStagingPartFile rejects path outside transferDir");
+
+            // Unlock and resume cleanly from 16384
+            locked.set(false);
+            session.handleFileOffer(jsonBytes(
+                    "transferId", 55L,
+                    "name", "midlock_up.bin",
+                    "size", midLockData.length,
+                    "sha256", midLockSha,
+                    "chunkSize", 16384,
+                    "overwrite", false
+            ));
+            FrameChannelReader.ReadResult mlResumeAccept = reader.readFrame(2000);
+            Map<String, Object> mlResumeMap = parseJson(mlResumeAccept.frame.payload);
+            expect(FileTransferJson.optBoolean(mlResumeMap, "ok", false)
+                    && FileTransferJson.optBoolean(mlResumeMap, "resumed", false)
+                    && FileTransferJson.optLong(mlResumeMap, "offset", -1L) == 16384L,
+                    "re-offer after unlock resumes mid-locked upload from offset=16384");
+            session.handleFileChunk(chunkPayload(55L, 16384L, midLockData, 16384, midLockData.length - 16384));
+            reader.readFrame(2000); // ack
+            FrameChannelReader.ReadResult mlFinal = reader.readFrame(2000);
+            Map<String, Object> mlFinalMap = parseJson(mlFinal.frame.payload);
+            expect(mlFinal.frame.type == Protocol.MSG_FILE_DONE
+                    && FileTransferJson.optBoolean(mlFinalMap, "ok", false)
+                    && midLockSha.equals(FileTransferJson.optString(mlFinalMap, "sha256", "")),
+                    "resumed upload after unlock completes with verified SHA-256");
+
+            // 12. Mid-download device lock aborts streaming with file-cancel(device-locked)
+            byte[] midDlData = new byte[16384 * 3];
+            File midDlFile = new File(tmpDir, "midlock_dl.bin");
+            Files.write(midDlFile.toPath(), midDlData);
+            session.handleFileGet(jsonBytes("transferId", 56L, "name", "midlock_dl.bin", "chunkSize", 16384));
+            reader.readFrame(2000); // file-offer
+            // Accept with windowChunks=1 so stream pauses after chunk 1 waiting for ACK
+            session.handleFileAccept(jsonBytes("transferId", 56L, "ok", true, "offset", 0L, "windowChunks", 1));
+            FrameChannelReader.ReadResult dlChunk1 = reader.readFrame(2000);
+            expect(dlChunk1.frame != null && dlChunk1.frame.type == Protocol.MSG_FILE_CHUNK,
+                    "mid-lock download delivers chunk 1 while unlocked");
+            // Lock device, then send ACK to release window -> stream loop must abort with device-locked!
+            locked.set(true);
+            session.handleFileAck(jsonBytes("transferId", 56L, "receivedBytes", 16384L));
+            FrameChannelReader.ReadResult dlLockCancel = reader.readFrame(2000);
+            Map<String, Object> dlLockCancelMap = parseJson(dlLockCancel.frame.payload);
+            expect(dlLockCancel.frame != null
+                    && dlLockCancel.frame.type == Protocol.MSG_FILE_CANCEL
+                    && "device-locked".equals(FileTransferJson.optString(dlLockCancelMap, "reason", "")),
+                    "mid-download device lock aborts stream with file-cancel(device-locked)");
+            locked.set(false);
         } finally {
             session.close();
             writer.close();
